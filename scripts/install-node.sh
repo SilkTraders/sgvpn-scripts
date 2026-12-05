@@ -1,8 +1,17 @@
 #!/usr/bin/env bash
 # =============================================================================
-#  MASTER-СКРИПТ ПОДГОТОВКИ НОДЫ  (v6)
+#  MASTER-СКРИПТ ПОДГОТОВКИ НОДЫ  (v6.1)
 #
-#  Изменения против v5:
+#  Изменения v6.1 против v6:
+#   - SSH: перед проверкой конфига (sshd -t) создаётся /run/sshd. На свежей
+#     Ubuntu 22.10+ с socket-активацией этой папки может не быть, пока
+#     ssh.service не запущен, и sshd -t падал с "Missing privilege separation
+#     directory: /run/sshd" — установка обрывалась на шаге [4/12].
+#   - Порты gRPC и Vision: у самостоятельной ноды (роль 3) по умолчанию 0 —
+#     self-steal ноды держат только XHTTP на 443 (решение 20.11.2026).
+#     У входящей ноды (роль 1) по умолчанию по-прежнему 2053,2083.
+#
+#  Изменения v6 против v5:
 #   - Отчёт печатает стандарт Xray, подтверждённый суточным тестом 12-13.11.2026
 #     (xmux, keepalive, sniffing, IPv4 на выходе). Старые значения в отчёте
 #     (maxConcurrency, cMaxReuseTimes, sc*-поля, xmux в инбаунде моста)
@@ -276,8 +285,16 @@ if [ "$CLIENT_ROLE" = true ]; then
     echo "=== Порты gRPC и Vision ==="
     echo "443/tcp (XHTTP) открывается всегда. Здесь — порты инбаундов gRPC и Vision."
     echo "Должны совпадать с \"port\" этих инбаундов в профиле Remnawave."
-    read -r -p "Порты через запятую [2053,2083] (0 = не открывать): " CLIENT_PORTS_INPUT
-    CLIENT_PORTS_INPUT="${CLIENT_PORTS_INPUT:-2053,2083}"
+    # Самостоятельная (self-steal) нода держит только XHTTP на 443:
+    # Reality не на 443 и одинаковый набор портов на нодах — лишние приметы.
+    if [ "$NODE_ROLE" = "3" ]; then
+        DEFAULT_CLIENT_PORTS="0"
+        echo "Самостоятельная нода (self-steal): по умолчанию только 443, без gRPC и Vision."
+    else
+        DEFAULT_CLIENT_PORTS="2053,2083"
+    fi
+    read -r -p "Порты через запятую [$DEFAULT_CLIENT_PORTS] (0 = не открывать): " CLIENT_PORTS_INPUT
+    CLIENT_PORTS_INPUT="${CLIENT_PORTS_INPUT:-$DEFAULT_CLIENT_PORTS}"
     if [ "$CLIENT_PORTS_INPUT" != "0" ]; then
         IFS=',' read -r -a RAW_PORTS <<< "$CLIENT_PORTS_INPUT"
         for p in "${RAW_PORTS[@]}"; do
@@ -453,6 +470,13 @@ chmod 644 /etc/ssh/sshd_config.d/00-hardening.conf
 
 CLOUD_INIT="/etc/ssh/sshd_config.d/50-cloud-init.conf"
 [ -f "$CLOUD_INIT" ] && sed -i -E 's/^[#[:space:]]*PasswordAuthentication.*/PasswordAuthentication no/' "$CLOUD_INIT"
+
+# На Ubuntu 22.10+ с socket-активацией /run/sshd создаёт сам ssh.service
+# при старте (RuntimeDirectory). Пока он не запущен, папки может не быть,
+# и sshd -t падает с "Missing privilege separation directory" — хотя конфиг
+# в порядке. Создаём её заранее: сервис при старте сделает то же самое.
+mkdir -p /run/sshd
+chmod 0755 /run/sshd
 
 sshd -t || die "Конфиг sshd не прошёл проверку. Ничего не перезапускаем."
 
