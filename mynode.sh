@@ -1,6 +1,10 @@
 #!/usr/bin/env bash
 # =============================================================================
-#  mynode — единая точка входа для скриптов SG VPN  (v3.1)
+#  mynode — единая точка входа для скриптов SG VPN  (v3.2)
+#
+#  v3.2: меню — пункт 13 спрашивает подсеть для поиска таргетов (раньше
+#  сканировал только подсеть самого сервера); пункт 15 — обновить mynode;
+#  на мосту пункты 16-18 — bridge-allow (доступ входящих нод к порту моста).
 #
 #  v3.1: команда bridge-check (scripts/bridge-check.sh) — ставится и на
 #  старые ноды, где её не было.
@@ -165,7 +169,7 @@ cmd_bridge_check() { run_tool "scripts/bridge-check.sh" "bridge-check" "$@"; }
 ask() { local v; read -r -p "$1" v; echo "$v"; }
 
 cmd_menu() {
-    local c ip port sni
+    local c ip port sni sub
     while true; do
         cat <<MENU
 
@@ -185,10 +189,20 @@ cmd_menu() {
  11) Скорость между серверами: ждать замер        канал, 20 с
  12) Скорость между серверами: запустить замер    канал, 20 с
  --- Прочее ---
- 13) Поиск Reality-таргетов                       сканирует подсеть
+ 13) Поиск Reality-таргетов (спросит подсеть)     сканирует подсеть
  14) Установка ноды
-  0) Выход
+ 15) Обновить команду mynode                      нет
 MENU
+        # Пункты моста — только там, где install-node.sh поставил bridge-allow.
+        if command -v bridge-allow >/dev/null 2>&1; then
+            cat <<BMENU
+ --- Мост: доступ входящих нод к порту моста ---
+ 16) Открыть доступ входящей ноде                 нет
+ 17) Показать, для кого открыт                    нет
+ 18) Закрыть доступ входящей ноде                 нет
+BMENU
+        fi
+        echo "  0) Выход"
         c="$(ask 'Номер: ')"
         # В подоболочке: ошибка одного пункта не закрывает меню.
         case "$c" in
@@ -208,8 +222,19 @@ MENU
                 # shellcheck disable=SC2086
                 ( cmd_bench --iperf-server $ip ) ;;
             12) ip="$(ask 'IP сервера, который ждёт замер: ')"; ( cmd_bench --iperf-client "$ip" ) ;;
-            13) ( cmd_scan ) ;;
+            13) sub="$(ask 'Подсеть, например 1.2.3.0/24 (пусто = подсеть этого сервера): ')"
+                if [[ -n "$sub" ]]; then ( cmd_scan --subnet "$sub" ); else ( cmd_scan ); fi ;;
             14) ( cmd_install ) ;;
+            16|17|18)
+                if ! command -v bridge-allow >/dev/null 2>&1; then
+                    warn "bridge-allow есть только на мосту (его ставит установка с ролью 2)."
+                elif [[ "$c" == 17 ]]; then
+                    ( bridge-allow -l )
+                else
+                    ip="$(ask 'IP входящей ноды: ')"
+                    if [[ "$c" == 16 ]]; then ( bridge-allow "$ip" ); else ( bridge-allow -d "$ip" ); fi
+                fi ;;
+            15) ( cmd_update ) && say "Если версия обновилась — выйдите (0) и снова запустите mynode: новое меню появится только после перезапуска." ;;
             0|q|"") return 0 ;;
             *)  warn "Нет такого пункта." ;;
         esac || true
