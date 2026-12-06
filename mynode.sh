@@ -3,9 +3,9 @@
 #  mynode — единая точка входа для скриптов SG VPN  (v4.0)
 #
 #  v4.0: все пункты в одном меню: новый сервер (1–9) → рабочая нода (10–15) →
-#  Psiphon и WARP (16–23) → обслуживание (24–27). Пункт 16 проверяет Psiphon
-#  и WARP вместе, 17 даёт текст для профиля ноды и спрашивает, что через что
-#  пускать. Psiphon и WARP ставятся сами при установке моста и ноды прямого
+#  Psiphon и WARP (16–24) → обслуживание (25–28). Пункт 16 проверяет Psiphon
+#  и WARP вместе, 17 и 18 — правила для профиля ноды: что пускать через
+#  Psiphon и что через WARP. Psiphon и WARP ставятся сами при установке моста и ноды прямого
 #  выхода (install-node v6.4).
 #
 #  v3.7: WARP для отдельных сайтов (scripts/warp-out.sh, пункты 26–28).
@@ -103,7 +103,7 @@ mynode — управление нодами SG VPN
   scan [опции]        Поиск Reality-таргетов (Linux и macOS)
   target ДОМЕН [IP]   Проверка домена на роль Reality target (Linux и macOS)
   warp КОМАНДА        WARP для отдельных сайтов: install | status | restart | uninstall [--force]
-  routes [КОМАНДА]    Что через какой выход (Psiphon/WARP) + профиль: list | menu | add ЧТО ВЫХОД | del ЧТО | profile
+  routes [КОМАНДА]    Что через какой выход: rules psiphon|warp | list | add ЧТО ВЫХОД | del ЧТО | profile [ВЫХОД]
   psiphon КОМАНДА     Нейросети через Psiphon: install | status | profile | region CC|auto | restart | log | uninstall [--restore-old] [--force] | cleanup-old
   self-install        Установить эту команду глобально как 'mynode'
   update              Обновить локальную копию до текущей версии из репозитория
@@ -193,7 +193,7 @@ cmd_routes() {
     say "Загрузка routes.sh (${GH_REF})..."
     TMP_FILE="$(mktemp)"
     fetch "scripts/routes.sh" "$TMP_FILE" || die "Не удалось скачать routes.sh"
-    bash "$TMP_FILE" "${@:-config}"
+    bash "$TMP_FILE" "${@:-list}"
 }
 
 cmd_target() {
@@ -263,7 +263,7 @@ menu_status() {
         echo "${C_WARN} ⚠️  Суточный тест хостера ВКЛЮЧЁН — выключите до установки ноды: пункт 7${C_OFF}"
     fi
     if node_installed && [[ ! -f /etc/cron.d/node-check ]]; then
-        echo "${C_WARN} ⚠️  Ежечасные замеры ноды выключены — включить: пункт 25${C_OFF}"
+        echo "${C_WARN} ⚠️  Ежечасные замеры ноды выключены — включить: пункт 26${C_OFF}"
     fi
     return 0
 }
@@ -271,7 +271,7 @@ menu_status() {
 # Пункт 16: проверить всё, что стоит из Psiphon и WARP
 cmd_exits_check() {
     if ! has_psiphon && ! has_warp; then
-        warn "Ни Psiphon, ни WARP на этом сервере нет. Поставить: пункт 19 (Psiphon), пункт 20 (WARP)."
+        warn "Ни Psiphon, ни WARP на этом сервере нет. Поставить: пункт 20 (Psiphon), пункт 21 (WARP)."
         return 0
     fi
     if has_psiphon; then echo ""; echo "████ PSIPHON (Gemini)"; ( cmd_psiphon status ); fi
@@ -316,19 +316,20 @@ BMENU
 
  PSIPHON И WARP — мост и нода прямого выхода
  16) Проверка: Gemini и сайты работают?       нет, ≈1 МБ трафика
- 17) Текст для профиля ноды                   нет
- 18) Сменить страну Psiphon                   нет; Gemini пропадёт на ≈1 мин
- 19) Поставить / обновить Psiphon             нет; Gemini пропадёт на ≈1 мин
- 20) Поставить / обновить WARP                нет
- 21) Удалить Psiphon                          нет
- 22) Удалить WARP                             нет
- 23) Удалить остатки manual32 (psiphon32)     нет
+ 17) Правила для профиля: Psiphon             нет
+ 18) Правила для профиля: WARP                нет
+ 19) Сменить страну Psiphon                   нет; Gemini пропадёт на ≈1 мин
+ 20) Поставить / обновить Psiphon             нет; Gemini пропадёт на ≈1 мин
+ 21) Поставить / обновить WARP                нет
+ 22) Удалить Psiphon                          нет
+ 23) Удалить WARP                             нет
+ 24) Удалить остатки manual32 (psiphon32)     нет
 
  ОБСЛУЖИВАНИЕ
- 24) Обновить mynode                          нет
- 25) Ежечасные замеры ноды: включить          нет
- 26) Ежечасные замеры ноды: выключить         нет
- 27) Справка по командам и опциям             нет
+ 25) Обновить mynode                          нет
+ 26) Ежечасные замеры ноды: включить          нет
+ 27) Ежечасные замеры ноды: выключить         нет
+ 28) Справка по командам и опциям             нет
   0) Выход
 TAIL
         c="$(ask 'Номер: ')"
@@ -370,12 +371,13 @@ TAIL
                     if [[ "$c" == 13 ]]; then ( bridge-allow "$ip" ); else ( bridge-allow -d "$ip" ); fi
                 fi ;;
             16) cmd_exits_check ;;
-            17) ( cmd_routes config ) ;;
-            18) sub="$(ask 'Страна выхода Psiphon (DE, NL, FR…; auto — подобрать самому): ')"
+            17) ( cmd_routes rules psiphon ) ;;
+            18) ( cmd_routes rules warp ) ;;
+            19) sub="$(ask 'Страна выхода Psiphon (DE, NL, FR…; auto — подобрать самому): ')"
                 [[ -n "$sub" ]] && ( cmd_psiphon region "$sub" ) ;;
-            19) ( cmd_psiphon install ) ;;
-            20) ( cmd_warp install ) ;;
-            21) if [[ "$(ask 'Удалить Psiphon? Введите YES: ')" == "YES" ]]; then
+            20) ( cmd_psiphon install ) ;;
+            21) ( cmd_warp install ) ;;
+            22) if [[ "$(ask 'Удалить Psiphon? Введите YES: ')" == "YES" ]]; then
                     if [[ "$(ask 'Включить обратно старый psiphon32 (manual32), если он был? (y/N): ')" =~ ^[YyДд]$ ]]; then
                         ( cmd_psiphon uninstall --restore-old )
                     else
@@ -384,18 +386,18 @@ TAIL
                                 && ( cmd_psiphon uninstall --force ); }
                     fi
                 else warn "Отменено."; fi ;;
-            22) if [[ "$(ask 'Удалить WARP? Введите YES: ')" == "YES" ]]; then
+            23) if [[ "$(ask 'Удалить WARP? Введите YES: ')" == "YES" ]]; then
                     ( cmd_warp uninstall ) || {
                         [[ "$(ask 'Удалить всё равно (эти сайты у клиентов перестанут открываться)? Введите YES: ')" == "YES" ]] \
                             && ( cmd_warp uninstall --force ); }
                 else warn "Отменено."; fi ;;
-            23) if [[ "$(ask 'Удалить остатки psiphon32 (manual32) насовсем? Введите YES: ')" == "YES" ]]; then
+            24) if [[ "$(ask 'Удалить остатки psiphon32 (manual32) насовсем? Введите YES: ')" == "YES" ]]; then
                     ( cmd_psiphon cleanup-old )
                 else warn "Отменено."; fi ;;
-            24) ( cmd_update ) && say "Если версия обновилась — выйдите (0) и снова запустите mynode: новое меню появится только после перезапуска." ;;
-            25) ( cmd_check --install ) ;;
-            26) ( cmd_check --uninstall ) ;;
-            27) usage ;;
+            25) ( cmd_update ) && say "Если версия обновилась — выйдите (0) и снова запустите mynode: новое меню появится только после перезапуска." ;;
+            26) ( cmd_check --install ) ;;
+            27) ( cmd_check --uninstall ) ;;
+            28) usage ;;
             0|q|"") return 0 ;;
             *)  warn "Нет такого пункта." ;;
         esac || true

@@ -1,6 +1,16 @@
 #!/usr/bin/env bash
 # =============================================================================
-#  routes — что через какой выход идёт на этой ноде (v1)
+#  routes — что через какой выход идёт на этой ноде (v1.2)
+#
+#  v1.2: отдельно «правила для Psiphon» и «правила для WARP»: показывает, что
+#  идёт через выход, даёт включить/выключить нейросети и свои сайты, печатает
+#  правила только для этого выхода.
+#
+#  v1.1: выбор по умолчанию: Gemini → Psiphon, остальные нейросети (ChatGPT,
+#  Claude, Perplexity, Grok, Copilot, ElevenLabs) → WARP — если WARP на ноде
+#  стоит; если нет, они идут напрямую. Gemini через WARP не работает (WARP
+#  выходит в стране ноды, а Gemini смотрит на страну), остальные нейросети
+#  не любят адреса дата-центров — им хватает адреса Cloudflare.
 #
 #  Выходы для отдельных сайтов:
 #    psiphon — Psiphon (scripts/psiphon-ai.sh), SOCKS5 127.0.0.1:1080, тег psiphon-out
@@ -10,20 +20,20 @@
 #  Выбор хранится на ноде в /etc/sgvpn/routes.conf: по строке «что выход».
 #  «Что» — готовая нейросеть из списка ниже (gemini, chatgpt…) или свой
 #  домен (example.com — вместе с поддоменами).
-#  Пока файла нет, действует выбор по умолчанию: только Gemini → psiphon,
-#  всё остальное — напрямую.
+#  Пока файла нет, действует выбор по умолчанию: Gemini → psiphon,
+#  остальные нейросети → warp (если WARP стоит), всё прочее — напрямую.
 #
 #  Профиль ноды скрипт НЕ меняет: команда profile печатает, что вписать в
 #  панель. Для каждого выхода — два правила: UDP этих доменов → BLOCK
 #  (браузер переходит с QUIC на TCP), TCP → выход.
 #
 #  Команды:
-#    routes                       показать выбор, спросить, менять ли, напечатать профиль
-#    routes menu                  поменять выбор
+#    routes rules psiphon         что идёт через Psiphon: включить/выключить, напечатать правила
+#    routes rules warp            то же для WARP
 #    routes list                  что куда идёт сейчас
 #    routes add ЧТО ВЫХОД         gemini psiphon | chatgpt warp | example.com warp
 #    routes del ЧТО               убрать
-#    routes profile               что вписать в профиль ноды
+#    routes profile [psiphon|warp] текст для профиля (все выходы или один)
 #
 #  В файле нет IP, ключей и других секретов.
 # =============================================================================
@@ -64,7 +74,10 @@ is_domain()  { [[ "$1" =~ ^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a
 # Текущий выбор: строки «что выход»
 entries() {
     if [ -s "$CONF" ]; then grep -vE '^\s*(#|$)' "$CONF"
-    else echo "gemini psiphon"; fi
+    else
+        echo "gemini psiphon"
+        if exit_up warp; then for k in chatgpt claude perplexity grok copilot elevenlabs; do echo "$k warp"; done; fi
+    fi
 }
 save_entries() {   # stdin → CONF
     local tmp; mkdir -p "$(dirname "$CONF")"
@@ -128,16 +141,28 @@ domains_for() {   # все домены, назначенные выходу
     done < <(entries) | tr ' ' '\n' | grep . | awk '!seen[$0]++' | tr '\n' ' '
 }
 
-cmd_profile() {
-    local e list used="" n=1
-    for e in $EXITS; do [ -n "$(domains_for "$e")" ] && used="$used $e"; done
-    if [ -z "$used" ]; then echo "Ничего не выбрано — в профиль вписывать нечего."; return; fi
+# Текст для профиля ноды. Без аргумента — все выходы, с аргументом — только один.
+cmd_profile() {   # cmd_profile [psiphon|warp]
+    local only="${1:-}" e list used="" n=1 name tag
+    for e in $EXITS; do
+        [ -n "$only" ] && [ "$e" != "$only" ] && continue
+        [ -n "$(domains_for "$e")" ] && used="$used $e"
+    done
+    if [ -z "$used" ]; then
+        if [ -n "$only" ]; then
+            name="$(exit_name "$only")"; tag="$(exit_tag "$only")"
+            echo ""
+            echo "Через $name сейчас ничего не идёт — правил для профиля нет."
+            echo "Если в профиле ноды остались выход \"$tag\" и его правила — удалите их."
+        else
+            echo "Ничего не выбрано — в профиль вписывать нечего."
+        fi
+        return
+    fi
     echo ""
-    echo "Что вписать в профиль ноды (Remnawave → Config Profiles)."
-    echo "Сейчас выбрано:"; entries | while read -r w x; do
-        printf '   %s → %s\n' "$(is_service "$w" && svc_title "$w" || echo "$w")" "$(exit_name "$x")"; done
+    echo "════ Текст для профиля ноды (Remnawave → Config Profiles) ════"
     echo ""
-    echo "$n) В \"outbounds\" — выходы (если их ещё нет):"; n=$((n + 1))
+    echo "$n) В \"outbounds\" — добавить (если такого tag ещё нет):"; n=$((n + 1))
     for e in $used; do
         cat <<OUT
 
@@ -149,9 +174,9 @@ cmd_profile() {
 OUT
     done
     echo ""
-    echo "$n) В \"routing\" → \"rules\" — правила в этом порядке, ВЫШЕ остальных правил"
-    echo "   с доменами (после правил блокировки private/рекламы/торрентов)."
-    echo "   Старые правила с psiphon-out / warp-out — заменить этими:"
+    echo "$n) В \"routing\" → \"rules\" — добавить ВЫШЕ остальных правил с доменами"
+    echo "   (после правил блокировки private / рекламы / торрентов)."
+    echo "   Если там уже есть правила с этим outboundTag — заменить их этими:"
     for e in $used; do
         # shellcheck disable=SC2046
         list="$(json_list $(domains_for "$e"))"
@@ -171,70 +196,76 @@ RULES
     done
     cat <<'NOTE'
 
-Зачем правило UDP → BLOCK: браузеры и приложения ходят ещё и по QUIC (UDP).
-Без этого правила QUIC ушёл бы мимо выхода напрямую с адреса сервера.
-Заблокированный QUIC приложение само заменяет на TCP, а TCP уходит в выход.
-Выход "BLOCK" (blackhole) в стандартном профиле уже есть.
+Первое правило (UDP → BLOCK) нужно: приложения ходят ещё и по QUIC (UDP), без него
+этот трафик ушёл бы мимо выхода. Заблокированный QUIC приложение само заменяет на TCP.
+Выход "BLOCK" в стандартном профиле уже есть.
 NOTE
     for e in $used; do
-        exit_up "$e" || warn "$(exit_name "$e") на этой ноде не запущен — сначала поставьте его"
+        exit_up "$e" || warn "$(exit_name "$e") на этой ноде не запущен — сначала поставьте его, иначе эти сайты не откроются"
     done
 }
 
-cmd_menu() {
+# Пункты «Правила для Psiphon» / «Правила для WARP»: показать, что идёт через
+# выход, дать включить и выключить нейросети и свои сайты, напечатать правила.
+cmd_rules() {   # cmd_rules psiphon|warp
     need_root
-    local c k i ex keys item
-    while true; do
-        cmd_list
-        echo "  1) Добавить нейросеть из списка"
-        echo "  2) Добавить свой сайт (домен)"
-        echo "  3) Убрать"
-        echo "  0) Готово"
-        read -r -p "Номер: " c
-        case "$c" in
-            1)  i=0; keys=""
-                echo ""
-                while IFS='|' read -r k _t _d; do
-                    i=$((i + 1)); keys="$keys $k"
-                    printf '  %2d) %s\n' "$i" "$_t"
-                done <<< "$CATALOG"
-                echo "  Можно несколько через пробел, например: 1 2 3"
-                read -r -p "Номера: " c
-                read -r -p "Через какой выход — psiphon или warp? [psiphon]: " ex; ex="${ex:-psiphon}"
-                for i in $c; do
-                    k="$(echo "$keys" | awk -v n="$i" '{print $n}')"
-                    if [ -z "$k" ]; then warn "нет пункта $i"; else ( cmd_add "$k" "$ex" ); fi
-                done ;;
-            2)  read -r -p "Домен (например example.com; поддомены попадут тоже): " item
-                read -r -p "Через какой выход — psiphon или warp? [warp]: " ex; ex="${ex:-warp}"
-                [ -n "$item" ] && ( cmd_add "$item" "$ex" ) ;;
-            3)  read -r -p "Что убрать (gemini, chatgpt, example.com…): " item
-                [ -n "$item" ] && ( cmd_del "$item" ) ;;
-            0|q|"") return 0 ;;
-            *)  warn "Нет такого пункта" ;;
-        esac
-    done
-}
-
-# Для пункта 22: показать, что куда идёт, спросить, менять ли, и напечатать профиль
-cmd_config() {
-    need_root
-    local a
-    cmd_list
+    local ex="${1:-}" name inp tok i k cur keys own_list item moved=""
+    case " $EXITS " in *" $ex "*) ;; *) die "Использование: routes rules psiphon|warp" ;; esac
+    name="$(exit_name "$ex")"
+    exit_up "$ex" || warn "$name на этой ноде не запущен — правила напечатаю, но сайты заработают, только когда он будет стоять"
     if [ -t 0 ]; then
-        read -r -p "Поменять, что через что идёт? (y/N): " a
-        [[ "$a" =~ ^[YyДд]$ ]] && cmd_menu
+        while true; do
+            echo ""
+            echo "Что идёт через $name ([✓] — да):"
+            i=0; keys=""
+            while IFS='|' read -r k _t _d; do
+                i=$((i + 1)); keys="$keys $k"
+                cur="$(entries | awk -v w="$k" '$1 == w {print $2}')"
+                if [ "$cur" = "$ex" ]; then printf '  %2d) [✓] %s\n' "$i" "$_t"
+                elif [ -n "$cur" ]; then printf '  %2d) [ ] %s  (сейчас через %s)\n' "$i" "$_t" "$(exit_name "$cur")"
+                else printf '  %2d) [ ] %s\n' "$i" "$_t"; fi
+            done <<< "$CATALOG"
+            own_list="$(entries | awk -v e="$ex" '$2 == e && $1 ~ /\./ {print $1}')"
+            for item in $own_list; do
+                i=$((i + 1)); keys="$keys $item"
+                printf '  %2d) [✓] %s  (свой сайт)\n' "$i" "$item"
+            done
+            echo ""
+            echo "  Номер — включить или выключить (можно несколько: 2 3)."
+            echo "  Свой сайт — впиши домен (например example.com)."
+            read -r -p "  Enter — готово, напечатать правила: " inp
+            [ -n "$inp" ] || break
+            for tok in $inp; do
+                if [[ "$tok" =~ ^[0-9]+$ ]]; then
+                    k="$(echo "$keys" | awk -v n="$tok" '{print $n}')"
+                    if [ -z "$k" ]; then warn "нет пункта $tok"; continue; fi
+                    cur="$(entries | awk -v w="$k" '$1 == w {print $2}')"
+                    if [ "$cur" = "$ex" ]; then ( cmd_del "$k" )
+                    else
+                        [ -n "$cur" ] && moved="$moved $cur"
+                        ( cmd_add "$k" "$ex" )
+                    fi
+                else
+                    ( cmd_add "$tok" "$ex" )
+                fi
+            done
+        done
     fi
-    cmd_profile
+    cmd_profile "$ex"
+    # Перенесли что-то с другого выхода — его правила в профиле тоже надо обновить,
+    # иначе старое правило перехватит этот трафик.
+    local o
+    for o in $(echo "$moved" | tr ' ' '\n' | sort -u); do
+        warn "часть сайтов перенесена из $(exit_name "$o") — обнови в профиле и правила $(exit_name "$o"): mynode → $( [ "$o" = psiphon ] && echo 17 || echo 18)"
+    done
 }
 
-case "${1:-config}" in
-    config)  cmd_config ;;
-    menu)    cmd_menu ;;
+case "${1:-list}" in
+    rules)   shift; cmd_rules "${1:-}" ;;
     list)    cmd_list ;;
     add)     shift; cmd_add "${1:-}" "${2:-}" ;;
     del|rm)  shift; cmd_del "${1:-}" ;;
-    profile) cmd_profile ;;
+    profile) shift; cmd_profile "${1:-}" ;;
     -h|--help|help) awk 'NR > 1 && /^#/ {sub(/^# ?/, ""); print; next} NR > 1 {exit}' "$0" ;;
     *) die "Неизвестная команда: $1 (справка: routes help)" ;;
 esac

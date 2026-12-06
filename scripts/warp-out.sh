@@ -4,8 +4,10 @@
 #
 #  Зачем: сайт или сервис не пускает адрес ноды —
 #  его трафик можно выпустить в интернет с адреса Cloudflare.
-#  Что пускать через WARP и что вписать в профиль ноды — mynode → 17
-#  (сам по себе WARP ничего не забирает: по умолчанию через него не идёт ничего).
+#  Что пускать через WARP и что вписать в профиль ноды — mynode → 18
+#  (сам по себе WARP ничего не забирает: трафик пойдёт через него, только когда
+#  в профиль ноды вписаны правила из mynode → 18; по умолчанию там — все нейросети,
+#  кроме Gemini).
 #
 #  Что ставит: официальный клиент Cloudflare WARP (пакет cloudflare-warp из
 #  репозитория pkg.cloudflareclient.com) в режиме ЛОКАЛЬНОГО ПРОКСИ:
@@ -108,8 +110,8 @@ cmd_install() {
     else warn "WARP пока не отвечает через прокси — подождите минуту и проверьте: mynode → 16"; fi
 
     hdr "Готово"
-    echo "  Сейчас через WARP не идёт ничего. Выбрать, что пускать (нейросеть или свой сайт),"
-    echo "  и получить текст для профиля ноды: mynode → 17"
+    echo "  Через WARP пойдут нейросети (кроме Gemini), когда впишешь в профиль ноды текст из mynode → 18."
+    echo "  Там же можно добавить свой сайт или убрать что-то из WARP."
     echo "  Диагностика:              mynode → 16"
     echo ""
 }
@@ -118,7 +120,7 @@ cmd_status() {
     need_root
     local problems=0
     bad() { warn "$*"; problems=$((problems + 1)); }
-    command -v warp-cli >/dev/null || die "WARP не установлен: mynode → 20"
+    command -v warp-cli >/dev/null || die "WARP не установлен: mynode → 21"
 
     hdr "Служба WARP"
     if systemctl is-active --quiet warp-svc; then ok "warp-svc работает"
@@ -155,7 +157,7 @@ cmd_status() {
     fi
     local conns; conns="$(ss -tnH state established "( dport = :$PORT )" 2>/dev/null | grep -c '127.0.0.1')"
     if [ "${conns:-0}" -gt 0 ]; then ok "сейчас через WARP идёт $conns соединений"
-    else info "сейчас соединений Xray → WARP нет. Если клиенты открывают выбранные сайты, а здесь всегда 0 — в профиле нет warp-out или правил (mynode → 17)"; fi
+    else info "сейчас соединений Xray → WARP нет. Если клиенты открывают выбранные сайты, а здесь всегда 0 — в профиле нет warp-out или правил (mynode → 18)"; fi
 
     hdr "Итог"
     if [ "$problems" -eq 0 ]; then echo "  ✅ Всё работает"
@@ -166,7 +168,7 @@ cmd_status() {
 cmd_restart() {
     need_root
     wcli disconnect >/dev/null 2>&1; sleep 2
-    proxy_mode || die "Режим не прокси — не подключаю. Переставьте: mynode → 20"
+    proxy_mode || die "Режим не прокси — не подключаю. Переставьте: mynode → 21"
     wcli connect >/dev/null 2>&1
     local _; for _ in $(seq 1 12); do warp_on && break; sleep 5; done
     if warp_on; then ok "WARP подключён"; else warn "WARP не поднялся за минуту — mynode → 16"; fi
@@ -187,7 +189,7 @@ cmd_uninstall() {
     DEBIAN_FRONTEND=noninteractive apt-get remove -y -qq cloudflare-warp >/dev/null 2>&1
     rm -f "$LIST" "$KEYRING"
     ok "WARP удалён"
-    warn "если в профиле ноды остался warp-out — уберите его и его правила (и уберите эти сайты из выбора: mynode → 17)"
+    warn "если в профиле ноды остался warp-out — уберите его и его правила (и уберите эти сайты из выбора: mynode → 18)"
 }
 
 case "${1:-status}" in

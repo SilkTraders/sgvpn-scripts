@@ -6,7 +6,7 @@
 #   - Мост и самостоятельная нода (роли 2 и 3): в конце установки сами
 #     ставятся Psiphon (scripts/psiphon-ai.sh, выход для Gemini) и WARP
 #     (scripts/warp-out.sh, выход для отдельных сайтов). Трафик они не
-#     забирают, пока в профиль ноды не вписан текст из mynode → 17.
+#     забирают, пока в профиль ноды не вписаны правила из mynode → 17 / 18.
 #     Если что-то не поставилось — установка ноды не прерывается.
 #
 #  Изменения v6.3 против v6.2:
@@ -1046,8 +1046,8 @@ fi
 if [ "$NODE_ROLE" != "1" ]; then
 echo "--- Нейросети и отдельные сайты (Psiphon и WARP ставятся в конце установки) ---"
 echo "mynode → 16                   проверка Psiphon и WARP"
-echo "mynode → 17                   текст для профиля ноды: что через Psiphon / WARP"
-echo "                              (по умолчанию: Gemini → Psiphon, через WARP — ничего)"
+echo "mynode → 17 / 18              правила для профиля ноды: что через Psiphon / через WARP"
+echo "                              (по умолчанию: Gemini → Psiphon, остальные нейросети → WARP)"
 echo ""
 fi
 echo "--- Контейнер ноды (папка /opt/remnanode) ---"
@@ -1154,7 +1154,7 @@ say "Диагностика: node-check"
 # --- Psiphon и WARP: мост и нода прямого выхода ---
 # Скачиваем скрипт из репозитория во временный файл и запускаем. Сбой здесь
 # установку ноды не прерывает: нода уже работает, Psiphon и WARP можно
-# поставить позже из меню (mynode → 19 / 20).
+# поставить позже из меню (mynode → 20 / 21).
 run_repo_script() {   # run_repo_script scripts/x.sh аргументы…
     local path="$1" tmp rc; shift
     tmp="$(mktemp)"
@@ -1170,8 +1170,8 @@ run_repo_script() {   # run_repo_script scripts/x.sh аргументы…
 if [ "$NODE_ROLE" != "1" ]; then
     echo ""
     say "Psiphon (выход для Gemini) и WARP (выход для отдельных сайтов)..."
-    run_repo_script scripts/psiphon-ai.sh install || warn "Psiphon не поставился — позже: mynode → 19"
-    run_repo_script scripts/warp-out.sh install   || warn "WARP не поставился — позже: mynode → 20"
+    run_repo_script scripts/psiphon-ai.sh install || warn "Psiphon не поставился — позже: mynode → 20"
+    run_repo_script scripts/warp-out.sh install   || warn "WARP не поставился — позже: mynode → 21"
     echo ""
-    warn "Последний шаг: mynode → 17 — текст для профиля ноды (Gemini через Psiphon). Вставьте его в профиль в панели."
+    warn "Последний шаг: mynode → 17 и 18 — правила для профиля ноды (Psiphon и WARP). Вставьте их в профиль в панели."
 fi

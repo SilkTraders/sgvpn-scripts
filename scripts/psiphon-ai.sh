@@ -626,7 +626,7 @@ cmd_cleanup_old() {
     [ "$found" = 1 ] || { ok "остатков psiphon32 нет — чистить нечего"; return 0; }
 
     systemctl is-active --quiet psiphon32.service \
-        && die "старый psiphon32 сейчас работает — сначала поставьте наш (mynode → 19), он его выключит"
+        && die "старый psiphon32 сейчас работает — сначала поставьте наш (mynode → 20), он его выключит"
     systemctl is-active --quiet "$UNIT" \
         || die "psiphon-ai не работает — без него старый удалять нельзя: у нейросетей не останется выхода (mynode → 16)"
     tunnel_alive \
