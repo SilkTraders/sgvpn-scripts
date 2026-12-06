@@ -1,10 +1,14 @@
 #!/usr/bin/env bash
 # =============================================================================
-#  psiphon-ai — выход нейросетей через Psiphon (v1.5)
+#  psiphon-ai — выход нейросетей через Psiphon (v1.6)
 #
-#  v1.5: Gemini проверяется настоящим вопросом (как в веб-версии), а не только
-#  по стране на странице. Если сам способ перестал работать — оценка по стране,
-#  отметка в журнале раз в сутки.
+#  v1.6: проверка Gemini вопросом убрана — гостю без аккаунта Google ставит
+#  капчу на вопрос даже на исправном выходе (06.12, нода aeza: клиенты через NL
+#  получают ответы, а запрос скрипта уходит на google.com/sorry). Gemini
+#  проверяется по странице: капча и страна, которую видит Google. Запросы
+#  через туннель — с User-Agent браузера.
+#
+#  v1.5: (пробная проверка Gemini вопросом — убрана в v1.6)
 #
 #  v1.4: сторож раз в минуту проверяет туннель (повтор через 10 с, перезапуск
 #  не чаще раза в 3 минуты), Gemini — раз в 5 минут; страну меняет после
@@ -152,7 +156,9 @@ set_env() {   # set_env КЛЮЧ ЗНАЧЕНИЕ
 }
 
 # Запрос через туннель Psiphon (SOCKS5, имя разрешает Psiphon)
-via() { local t="$1"; shift; curl -s --max-time "$t" --socks5-hostname "127.0.0.1:$PORT" "$@"; }
+# User-Agent обычного браузера: на «curl/…» Google отдаёт урезанную страницу Gemini
+UA='Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/142.0.0.0 Safari/537.36'
+via() { local t="$1"; shift; curl -s --max-time "$t" --socks5-hostname "127.0.0.1:$PORT" -A "$UA" "$@"; }
 
 tunnel_alive() { [ "$(via 15 -o /dev/null -w '%{http_code}' https://www.gstatic.com/generate_204 2>/dev/null)" = 204 ]; }
 wait_tunnel() {   # wait_tunnel СЕКУНД
@@ -165,58 +171,25 @@ exit_info() {
     via 15 https://www.cloudflare.com/cdn-cgi/trace 2>/dev/null \
         | awk -F= '$1 == "ip" {ip = $2} $1 == "loc" {cc = $2} END {print ip, cc}'
 }
-# Gemini: "ok СТРАНА [пометка]" / "bad ПРИЧИНА" / "down"
+# Gemini: "ok СТРАНА" / "bad ПРИЧИНА" / "down"
+# По странице gemini.google.com/app: капча Google или код страны из запрещённых
+# (трёхбуквенный код, который видит Google, есть в странице) — выход не годится.
 #
-# Два шага:
-#  1. Страница gemini.google.com/app: капча Google или код страны из запрещённых —
-#     выход не годится. Код страны (3 буквы), который видит Google, есть в странице.
-#  2. Настоящий вопрос Gemini — тем же запросом, что шлёт веб-версия (адрес
-#     StreamGenerate, токены берутся со страницы). Страница может открываться и
-#     показывать «хорошую» страну, а на вопрос Gemini отказывает — это ловит шаг 2.
-#     Полный ответ — десятки КБ, отказ — сотни байт.
-#  Если шаг 2 не получилось выполнить (Google поменял страницу, нет токенов,
-#  запрос не принят) — это не считается отказом: оценка по шагу 1, а в
-#  $QSTAT пишется "broken", сторож раз в сутки отметит это в журнале.
-QSTAT_OK_BYTES=3000
+# Почему без «настоящего вопроса» (v1.5 пробовала): гостю без аккаунта Google
+# ставит капчу на вопрос даже на исправном выходе — проверено 06.12 на ноде
+# aeza: через выход NL клиенты получают ответы Gemini, а запрос скрипта уходит
+# на google.com/sorry. Такая проверка зря меняла бы хорошие страны.
 gemini_check() {
-    local jar page url body cc bl sid at resp code size
-    jar="$(mktemp)"
-    page="$(via 25 -L --compressed -c "$jar" -H 'Accept-Language: ru-RU,ru;q=0.9,en;q=0.8' \
+    local page url body cc
+    page="$(via 25 -L --compressed -H 'Accept-Language: ru-RU,ru;q=0.9,en;q=0.8' \
             -w '\n%{url_effective}' https://gemini.google.com/app 2>/dev/null)"
     url="${page##*$'\n'}"; body="${page%$'\n'*}"
-    case "$url" in *"/sorry/"*|*google_abuse*) rm -f "$jar"; echo "bad капча Google"; return ;; esac
-    [ -n "$body" ] || { rm -f "$jar"; echo "down"; return; }
+    case "$url" in *"/sorry/"*|*google_abuse*) echo "bad капча Google"; return ;; esac
+    [ -n "$body" ] || { echo "down"; return; }
     cc="$(printf '%s' "$body" | grep -oE '200,"[A-Z]{3}"' | head -1 | grep -oE '[A-Z]{3}')"
-    if [ -n "$cc" ] && in_list "$cc" "$GEMINI_DENY"; then rm -f "$jar"; echo "bad страна $cc"; return; fi
-
-    # Токены веб-версии: at (SNlM0e), номер сборки (cfb2h), id сессии (FdrFJe)
-    tok() { printf '%s' "$body" | grep -oE "\"$1\":\"[^\"]*\"" | head -1 | cut -d'"' -f4; }
-    at="$(tok SNlM0e)"; bl="$(tok cfb2h)"; sid="$(tok FdrFJe)"
-    if [ -z "$at" ] || [ -z "$bl" ]; then
-        rm -f "$jar"; qstat broken 0 "нет токенов на странице"; echo "ok ${cc:-?} (вопрос не проверен)"; return
-    fi
-    resp="$(via 40 --compressed -b "$jar" -w '\n%{http_code}' \
-        -H 'Origin: https://gemini.google.com' -H 'X-Same-Domain: 1' \
-        -H 'Content-Type: application/x-www-form-urlencoded;charset=UTF-8' \
-        --data-urlencode 'f.req=[null,"[[\"Сколько будет 2+2? Ответь одним словом.\"],null,[\"\",\"\",\"\"]]"]' \
-        --data-urlencode "at=$at" \
-        "https://gemini.google.com/_/BardChatUi/data/assistant.lamda.BardFrontendService/StreamGenerate?bl=$bl&f.sid=$sid&hl=ru&_reqid=$((RANDOM * 10 + 100000))&rt=c" \
-        2>/dev/null)"
-    rm -f "$jar"
-    code="${resp##*$'\n'}"; size="$(printf '%s' "${resp%$'\n'*}" | wc -c | tr -d ' ')"
-    if [ "$code" != 200 ]; then
-        if [ -z "$code" ] || [ "$code" = 000 ]; then echo "down"; return; fi
-        qstat broken "$size" "ответ HTTP $code"; echo "ok ${cc:-?} (вопрос не проверен)"; return
-    fi
-    if [ "$size" -ge "$QSTAT_OK_BYTES" ]; then
-        qstat ok "$size" ""; echo "ok ${cc:-?} (ответил на вопрос)"
-    else
-        qstat refused "$size" ""; echo "bad отказал на вопрос (ответ $size байт)"
-    fi
+    if [ -n "$cc" ] && in_list "$cc" "$GEMINI_DENY"; then echo "bad страна $cc"; return; fi
+    echo "ok ${cc:-?}"
 }
-# Итог последней проверки вопросом: ok | refused | broken
-QSTAT="$DATA/gemini-question"
-qstat() { printf '%s %s %s %s\n' "$1" "$2" "$(date '+%F %T')" "$3" > "$QSTAT" 2>/dev/null || true; }
 
 # ChatGPT API без ключа: 401 — доступен, 403 — страна не поддерживается
 openai_check() { via 15 -o /dev/null -w '%{http_code}' https://api.openai.com/v1/models 2>/dev/null; }
@@ -534,10 +507,6 @@ cmd_status() {
         local g o
         g="$(gemini_check)"
         case "$g" in
-            *"ответил на вопрос"*) ok "Gemini: ответил на вопрос (Google видит страну $(echo "$g" | cut -d' ' -f2))" ;;
-            *"вопрос не проверен"*)
-                ok "Gemini: страна подходит ($(echo "$g" | cut -d' ' -f2))"
-                bad "Gemini: проверить вопросом не удалось ($(cut -d' ' -f5- "$QSTAT" 2>/dev/null)) — Google мог поменять веб-версию, скрипту нужна правка" ;;
             ok*)  ok "Gemini: пускает (Google видит страну ${g#ok })" ;;
             bad*) bad "Gemini: не пускает — ${g#bad }. Сменить страну: psiphon-ai region auto" ;;
             *)    bad "Gemini: не ответил за 25 с — туннель медленный или Google тормозит" ;;
@@ -635,7 +604,7 @@ cmd_watch() {
     [ -x "$BIN" ] || exit 0
     # Если сейчас идёт ручная команда (region, install…) — эту проверку пропускаем
     exec 9>"$LOCK"; if command -v flock >/dev/null; then flock -n 9 || exit 0; fi
-    local last_full=0 last_restart=0 bad_n=0 last_rot=0 rot_day="" rot_n=0 qlog_day="" now today why rc
+    local last_full=0 last_restart=0 bad_n=0 last_rot=0 rot_day="" rot_n=0 now today why rc
     # shellcheck disable=SC1090
     [ -r "$STATE" ] && . "$STATE"
     now="$(date +%s)"; today="$(date +%F)"
@@ -654,10 +623,6 @@ cmd_watch() {
     elif [ $((now - last_full)) -ge "$FULL_EVERY" ]; then
         last_full="$now"
         why="$(exit_good)"; rc=$?
-        if [ -r "$QSTAT" ] && [ "$(cut -d' ' -f1 "$QSTAT")" = broken ] && [ "${qlog_day:-}" != "$today" ]; then
-            logw "проверка Gemini вопросом не работает ($(cut -d' ' -f5- "$QSTAT")) — оцениваю по стране; если так несколько дней, скрипту нужна правка"
-            qlog_day="$today"
-        fi
         if [ "$rc" = 0 ]; then
             bad_n=0
         elif [ "$rc" = 1 ]; then
@@ -681,8 +646,8 @@ cmd_watch() {
             fi
         fi
     fi
-    printf 'last_full=%s\nlast_restart=%s\nbad_n=%s\nlast_rot=%s\nrot_day=%s\nrot_n=%s\nqlog_day=%s\n' \
-        "$last_full" "$last_restart" "$bad_n" "$last_rot" "$rot_day" "$rot_n" "$qlog_day" > "$STATE"
+    printf 'last_full=%s\nlast_restart=%s\nbad_n=%s\nlast_rot=%s\nrot_day=%s\nrot_n=%s\n' \
+        "$last_full" "$last_restart" "$bad_n" "$last_rot" "$rot_day" "$rot_n" > "$STATE"
     # журнал не растёт бесконечно: последние 2000 строк
     if [ -f "$LOG" ] && [ "$(wc -l < "$LOG")" -gt 2500 ]; then tail -n 2000 "$LOG" > "$LOG.tmp" && mv -f "$LOG.tmp" "$LOG"; fi
 }
