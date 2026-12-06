@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
 # =============================================================================
-#  mynode — единая точка входа для скриптов SG VPN  (v3.4)
+#  mynode — единая точка входа для скриптов SG VPN  (v3.5)
+#
+#  v3.5: команда psiphon (scripts/psiphon-ai.sh) — свой выход нейросетей через
+#  Psiphon со сторожем, вместо скриптов manual32. Меню: раздел «Нейросети», 20–24.
 #
 #  v3.4: команда target ДОМЕН [IP] (scripts/target-check.sh) — проверка
 #  домена на роль Reality target: DNS, ответ сайта, TLS 1.3, h2, сертификат
@@ -86,6 +89,7 @@ mynode — управление нодами SG VPN
   bridge-check IP [ПОРТ] [SNI]  Доходит ли входящая нода до моста (требует root)
   scan [опции]        Поиск Reality-таргетов (Linux и macOS)
   target ДОМЕН [IP]   Проверка домена на роль Reality target (Linux и macOS)
+  psiphon КОМАНДА     Нейросети через Psiphon: install | status | profile | region CC|auto | restart | log | uninstall [--restore-old]
   self-install        Установить эту команду глобально как 'mynode'
   update              Обновить локальную копию до текущей версии из репозитория
   help                Эта справка
@@ -115,6 +119,7 @@ mynode — управление нодами SG VPN
   sudo mynode bench --quick
   mynode scan --subnet 91.234.56.0/24
   mynode target example.com
+  mynode psiphon install
 
 Первый запуск (без установки):
   bash <(curl -fsSL ${RAW_BASE}/mynode.sh) install
@@ -147,6 +152,15 @@ cmd_install() {
     fetch "scripts/install-node.sh" "$TMP_FILE" || die "Не удалось скачать install-node.sh"
     chmod +x "$TMP_FILE"
     bash "$TMP_FILE" "$@"
+}
+
+cmd_psiphon() {
+    [[ "$(uname -s)" == "Linux" ]] || die "psiphon работает только на Linux-сервере."
+    [[ "$EUID" -eq 0 ]] || die "psiphon требует root — запустите через sudo."
+    say "Загрузка psiphon-ai.sh (${GH_REF})..."
+    TMP_FILE="$(mktemp)"
+    fetch "scripts/psiphon-ai.sh" "$TMP_FILE" || die "Не удалось скачать psiphon-ai.sh"
+    bash "$TMP_FILE" "${@:-status}"
 }
 
 cmd_target() {
@@ -262,6 +276,13 @@ BMENU
  17) Справка по командам и опциям               нет
  18) Ежечасные замеры: включить                 нет
  19) Ежечасные замеры: выключить                нет
+
+ НЕЙРОСЕТИ ЧЕРЕЗ PSIPHON (мост или нода прямого выхода)
+ 20) Установить / обновить (заменит psiphon32)  нет
+ 21) Состояние: страна, Gemini, ChatGPT         нет
+ 22) Что вписать в профиль ноды                 нет
+ 23) Сменить страну выхода                      нет
+ 24) Удалить                                    нет
   0) Выход
 SMENU
         c="$(ask 'Номер: ')"
@@ -306,6 +327,18 @@ SMENU
             17) usage ;;
             18) ( cmd_check --install ) ;;
             19) ( cmd_check --uninstall ) ;;
+            20) ( cmd_psiphon install ) ;;
+            21) ( cmd_psiphon status ) ;;
+            22) ( cmd_psiphon profile ) ;;
+            23) sub="$(ask 'Страна выхода (DE, NL, FR…; auto — подобрать самому): ')"
+                [[ -n "$sub" ]] && ( cmd_psiphon region "$sub" ) ;;
+            24) if [[ "$(ask 'Удалить psiphon-ai? Введите YES: ')" == "YES" ]]; then
+                    if [[ "$(ask 'Включить обратно старый psiphon32 (manual32), если он был? (y/N): ')" =~ ^[YyДд]$ ]]; then
+                        ( cmd_psiphon uninstall --restore-old )
+                    else
+                        ( cmd_psiphon uninstall )
+                    fi
+                else warn "Отменено."; fi ;;
             0|q|"") return 0 ;;
             *)  warn "Нет такого пункта." ;;
         esac || true
@@ -385,6 +418,7 @@ case "$1" in
     bridge-check) shift; cmd_bridge_check "$@" ;;
     scan)         shift; cmd_scan "$@" ;;
     target)       shift; cmd_target "$@" ;;
+    psiphon)      shift; cmd_psiphon "$@" ;;
     menu)         cmd_menu ;;
     self-install) cmd_self_install ;;
     update)       cmd_update ;;
