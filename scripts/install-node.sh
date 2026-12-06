@@ -1,6 +1,12 @@
 #!/usr/bin/env bash
 # =============================================================================
-#  MASTER-СКРИПТ ПОДГОТОВКИ НОДЫ  (v6.1)
+#  MASTER-СКРИПТ ПОДГОТОВКИ НОДЫ  (v6.2)
+#
+#  Изменения v6.2 против v6.1:
+#   - bridge-check больше не встроен в скрипт: ставится из репозитория
+#     (scripts/bridge-check.sh) в /usr/local/sbin, как node-check и как
+#     "mynode bridge-check". Старая встроенная копия из /usr/local/bin
+#     удаляется — на всех нодах одна, актуальная версия.
 #
 #  Изменения v6.1 против v6:
 #   - SSH: перед проверкой конфига (sshd -t) создаётся /run/sshd. На свежей
@@ -780,45 +786,26 @@ rm -f "$MN_TMP"
 if [ "$MYNODE_OK" != true ]; then warn "mynode скачать не удалось — меню на ноде не будет, остальное работает."; fi
 
 # --- bridge-check: ставится на любую ноду, запускается на ВХОДЯЩЕЙ ---
-# Проверяет то, что панель не видит: доходит ли TCP от этой ноды до моста
-# и отвечает ли мост TLS 1.3 с нужным SNI. Без nc — через /dev/tcp bash.
-cat > /usr/local/bin/bridge-check <<'BCHECK'
-#!/usr/bin/env bash
-# Использование: bridge-check <IP_МОСТА> [ПОРТ=2087] [SNI]
-set -uo pipefail
-IP="${1:-}"; PORT="${2:-2087}"; SNI="${3:-}"
-if [ -z "$IP" ]; then
-    echo "Использование: bridge-check <IP_МОСТА> [ПОРТ=2087] [SNI]"
-    echo "Запускать на ВХОДЯЩЕЙ ноде."
-    exit 2
-fi
-
-if timeout 5 bash -c "</dev/tcp/$IP/$PORT" 2>/dev/null; then
-    echo "✓ TCP $IP:$PORT доступен с этой ноды"
-else
-    MY_IP="$(curl -s4 --max-time 5 https://ifconfig.me || echo '<IP_ЭТОЙ_НОДЫ>')"
-    echo "✗ TCP $IP:$PORT недоступен с этой ноды"
-    echo "  Чаще всего — файрвол моста. На мосту выполните:"
-    echo "    sudo bridge-allow $MY_IP"
-    echo "  Если не помогло — проверьте, что Xray на мосту слушает порт:"
-    echo "    ss -tlnp | grep :$PORT"
-    exit 1
-fi
-
-if [ -n "$SNI" ]; then
-    OUT="$(curl -vk -m 10 --resolve "$SNI:$PORT:$IP" "https://$SNI:$PORT" 2>&1 || true)"
-    if grep -q 'TLSv1.3' <<< "$OUT"; then
-        echo "✓ TLS 1.3 с SNI $SNI"
-        grep -m1 'subject:' <<< "$OUT" | sed 's/^\*[[:space:]]*/  /'
-    else
-        echo "✗ TLS 1.3 с SNI $SNI не получен. Последние строки curl:"
-        tail -5 <<< "$OUT" | sed 's/^/  /'
-        echo "  Проверьте на мосту: доступен ли target Reality и отдаёт ли он TLS 1.3."
-        exit 1
+# Проверяет то, что панель не видит: доходит ли TCP от этой ноды до моста,
+# отвечает ли мост маской и ходит ли через него Xray этой ноды.
+# Одна версия на все ноды — scripts/bridge-check.sh из репозитория, в тот же
+# путь, куда её ставит "mynode bridge-check". Раньше здесь была встроенная
+# копия в /usr/local/bin, которая отставала от репозитория и из-за порядка
+# PATH то находилась, то нет — её удаляем.
+BRIDGE_CHECK="/usr/local/sbin/bridge-check"
+BRIDGE_CHECK_OK=false
+BC_TMP="$(mktemp)"
+if curl -fsSL --max-time 20 -o "$BC_TMP" "$RAW_BASE/scripts/bridge-check.sh" 2>/dev/null \
+   || curl -fsSL --max-time 20 -o "$BC_TMP" "$MIRROR_BASE/scripts/bridge-check.sh" 2>/dev/null; then
+    if head -n 1 "$BC_TMP" | grep -q '^#!'; then
+        install -m 755 "$BC_TMP" "$BRIDGE_CHECK"
+        BRIDGE_CHECK_OK=true
+        say "bridge-check установлен."
     fi
 fi
-BCHECK
-chmod +x /usr/local/bin/bridge-check
+rm -f "$BC_TMP"
+rm -f /usr/local/bin/bridge-check
+if [ "$BRIDGE_CHECK_OK" != true ]; then warn "bridge-check скачать не удалось. Позже он поставится сам при первом: mynode bridge-check"; fi
 
 # --- bridge-allow: только на мосту ---
 if [ "$NODE_ROLE" = "2" ]; then
