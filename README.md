@@ -23,7 +23,7 @@ bash <(curl -fsSL https://raw.githubusercontent.com/SilkTraders/sgvpn-scripts/ma
  НОВЫЙ СЕРВЕР — по шагам сверху вниз
   1) Тест хостера: быстрый                      нет, ≈150 МБ трафика
   2) Тест хостера: полный                       ВСЕ ЯДРА ≈35 с
-  3) Поиск Reality-таргетов (спросит подсеть)   сканирует подсеть
+  3) Reality-таргет: поиск или проверка домена  скан подсети / нет
   4) Установка ноды                             только на новом сервере
      Дополнительно, если сомневаетесь в хостере:
   5) Суточный тест хостера: включить            ВСЕ ЯДРА 15 с раз в час
@@ -58,8 +58,9 @@ bash <(curl -fsSL https://raw.githubusercontent.com/SilkTraders/sgvpn-scripts/ma
 | 1 | Ставлю `mynode` | команда выше |
 | 2 | Тестирую хостера | `mynode` → **1**, потом **2** |
 | 3 | Ищу Reality-таргет | `mynode` → **3** → подсеть сервера |
+| 3a | Проверяю выбранный домен (TLS 1.3, h2, сертификат, все его домены) | `mynode` → **3** → домен |
 | 4 | Создаю ноду в панели Remnawave | IP сервера, порт `2222`, профиль |
-| 5 | Устанавливаю ноду | `sudo -E mynode install --panel-ip=<IP_ПАНЕЛИ>` (или `mynode` → **4**) |
+| 5 | Устанавливаю ноду | `mynode install --panel-ip=<IP_ПАНЕЛИ>` (или `mynode` → **4**, IP спросит сам) |
 | 6 | Проверяю вход в **новом окне**, потом `YES` | `ssh -p <ПОРТ_ИЗ_ОТЧЁТА> <пользователь>@<IP>` |
 | 7 | Вставляю compose из панели в открывшийся nano | `Ctrl+O`, `Enter`, `Ctrl+X` |
 
@@ -74,6 +75,7 @@ bash <(curl -fsSL https://raw.githubusercontent.com/SilkTraders/sgvpn-scripts/ma
 |---|---|
 | Как нода сейчас | `mynode` → **10** |
 | Как было за часы/дни | `mynode` → **11** |
+| Жив ли ещё таргет | `mynode` → **3** → домен (или `mynode target ДОМЕН`) |
 | Обновить `mynode` | `mynode` → **16** |
 
 ## Подключить входящую ноду к мосту
@@ -111,7 +113,8 @@ bash <(curl -fsSL https://raw.githubusercontent.com/SilkTraders/sgvpn-scripts/ma
 mynode.sh                ← команда mynode (меню). Ставится в /usr/local/bin/mynode
 scripts/
   host-bench.sh          ← тест хостера            (mynode bench,  пункты 1, 2, 5–9)
-  scan-target.sh         ← поиск Reality-таргетов  (mynode scan,   пункт 3)
+  scan-target.sh         ← поиск Reality-таргетов  (mynode scan,   пункт 3 + подсеть)
+  target-check.sh        ← проверка домена-таргета (mynode target, пункт 3 + домен)
   install-node.sh        ← установка ноды          (mynode install, пункт 4)
   node-check.sh          ← проверка ноды           (mynode check,  пункты 10, 11, 18, 19)
   bridge-check.sh        ← связь вход → мост       (mynode bridge-check, пункт 12)

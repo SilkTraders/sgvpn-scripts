@@ -1,6 +1,11 @@
 #!/usr/bin/env bash
 # =============================================================================
-#  mynode — единая точка входа для скриптов SG VPN  (v3.3)
+#  mynode — единая точка входа для скриптов SG VPN  (v3.4)
+#
+#  v3.4: команда target ДОМЕН [IP] (scripts/target-check.sh) — проверка
+#  домена на роль Reality target: DNS, ответ сайта, TLS 1.3, h2, сертификат
+#  и все его домены. В меню — тот же пункт 3: ввели подсеть — поиск,
+#  ввели домен — проверка.
 #
 #  v3.3: меню перестроено в порядке работы: «Новый сервер» по шагам
 #  (тест → таргет → установка), «Рабочая нода», «Обслуживание». Над меню —
@@ -80,6 +85,7 @@ mynode — управление нодами SG VPN
   bench [опции]       Проверка сервера хостера (требует root)
   bridge-check IP [ПОРТ] [SNI]  Доходит ли входящая нода до моста (требует root)
   scan [опции]        Поиск Reality-таргетов (Linux и macOS)
+  target ДОМЕН [IP]   Проверка домена на роль Reality target (Linux и macOS)
   self-install        Установить эту команду глобально как 'mynode'
   update              Обновить локальную копию до текущей версии из репозитория
   help                Эта справка
@@ -108,6 +114,7 @@ mynode — управление нодами SG VPN
   sudo mynode check
   sudo mynode bench --quick
   mynode scan --subnet 91.234.56.0/24
+  mynode target example.com
 
 Первый запуск (без установки):
   bash <(curl -fsSL ${RAW_BASE}/mynode.sh) install
@@ -139,6 +146,13 @@ cmd_install() {
     TMP_FILE="$(mktemp)"
     fetch "scripts/install-node.sh" "$TMP_FILE" || die "Не удалось скачать install-node.sh"
     chmod +x "$TMP_FILE"
+    bash "$TMP_FILE" "$@"
+}
+
+cmd_target() {
+    say "Загрузка target-check.sh (${GH_REF})..."
+    TMP_FILE="$(mktemp)"
+    fetch "scripts/target-check.sh" "$TMP_FILE" || die "Не удалось скачать target-check.sh"
     bash "$TMP_FILE" "$@"
 }
 
@@ -218,7 +232,7 @@ cmd_menu() {
  НОВЫЙ СЕРВЕР — по шагам сверху вниз
   1) Тест хостера: быстрый                      нет, ≈150 МБ трафика
   2) Тест хостера: полный                       ВСЕ ЯДРА ≈35 с
-  3) Поиск Reality-таргетов (спросит подсеть)   сканирует подсеть
+  3) Reality-таргет: поиск или проверка домена  скан подсети / нет
   4) Установка ноды                             только на новом сервере
      Дополнительно, если сомневаетесь в хостере:
   5) Суточный тест хостера: включить            ВСЕ ЯДРА 15 с раз в час
@@ -255,8 +269,17 @@ SMENU
         case "$c" in
             1)  ( cmd_bench --quick ) ;;
             2)  ( cmd_bench ) ;;
-            3)  sub="$(ask 'Подсеть, например 1.2.3.0/24 (пусто = подсеть этого сервера): ')"
-                if [[ -n "$sub" ]]; then ( cmd_scan --subnet "$sub" ); else ( cmd_scan ); fi ;;
+            3)  echo " Подсеть (1.2.3.0/24) — найти кандидатов; домен (site.com) — проверить его."
+                sub="$(ask 'Подсеть или домен (пусто = подсеть этого сервера): ')"
+                if [[ -z "$sub" ]]; then
+                    ( cmd_scan )
+                elif [[ "$sub" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}/[0-9]{1,2}$ ]]; then
+                    ( cmd_scan --subnet "$sub" )
+                else
+                    ip="$(ask 'IP, к которому подключаться (пусто = по DNS): ')"
+                    # shellcheck disable=SC2086
+                    ( cmd_target "$sub" $ip )
+                fi ;;
             4)  ( cmd_install ) ;;
             5)  ( cmd_bench --watch ) ;;
             6)  ( cmd_bench --history ) ;;
@@ -361,6 +384,7 @@ case "$1" in
     bench)        shift; cmd_bench "$@" ;;
     bridge-check) shift; cmd_bridge_check "$@" ;;
     scan)         shift; cmd_scan "$@" ;;
+    target)       shift; cmd_target "$@" ;;
     menu)         cmd_menu ;;
     self-install) cmd_self_install ;;
     update)       cmd_update ;;
