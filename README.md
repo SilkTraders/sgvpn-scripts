@@ -52,6 +52,7 @@ bash <(curl -fsSL https://raw.githubusercontent.com/SilkTraders/sgvpn-scripts/ma
  22) Что вписать в профиль ноды                 нет
  23) Сменить страну выхода                      нет
  24) Удалить                                    нет
+ 25) Удалить остатки psiphon32 (manual32)       нет
 ```
 
 Справа — нагрузка на сервер. «ВСЕ ЯДРА» — только на сервере без клиентов.
@@ -107,6 +108,7 @@ Xray отправляет туда только нейросети. Сторож
 
 Не работает Gemini — **23** → `auto`. Журнал сторожа: `psiphon-ai log`.
 Откат на старый psiphon32: **24** → `YES` → `y`.
+Когда наш работает стабильно несколько дней — убрать остатки старого: **25** → `YES`.
 
 ---
 
@@ -139,7 +141,7 @@ scripts/
   install-node.sh        ← установка ноды          (mynode install, пункт 4)
   node-check.sh          ← проверка ноды           (mynode check,  пункты 10, 11, 18, 19)
   bridge-check.sh        ← связь вход → мост       (mynode bridge-check, пункт 12)
-  psiphon-ai.sh          ← нейросети через Psiphon (mynode psiphon, пункты 20–24)
+  psiphon-ai.sh          ← нейросети через Psiphon (mynode psiphon, пункты 20–25)
 ```
 
 В корне — только `mynode.sh`. Всё остальное — в `scripts/`: серверы скачивают файлы по этим путям.

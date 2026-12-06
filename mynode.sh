@@ -1,9 +1,11 @@
 #!/usr/bin/env bash
 # =============================================================================
-#  mynode — единая точка входа для скриптов SG VPN  (v3.5)
+#  mynode — единая точка входа для скриптов SG VPN  (v3.6)
+#
+#  v3.6: пункт 25 — удалить остатки старого psiphon32 (manual32).
 #
 #  v3.5: команда psiphon (scripts/psiphon-ai.sh) — свой выход нейросетей через
-#  Psiphon со сторожем, вместо скриптов manual32. Меню: раздел «Нейросети», 20–24.
+#  Psiphon со сторожем, вместо скриптов manual32. Меню: раздел «Нейросети», 20–25.
 #
 #  v3.4: команда target ДОМЕН [IP] (scripts/target-check.sh) — проверка
 #  домена на роль Reality target: DNS, ответ сайта, TLS 1.3, h2, сертификат
@@ -89,7 +91,7 @@ mynode — управление нодами SG VPN
   bridge-check IP [ПОРТ] [SNI]  Доходит ли входящая нода до моста (требует root)
   scan [опции]        Поиск Reality-таргетов (Linux и macOS)
   target ДОМЕН [IP]   Проверка домена на роль Reality target (Linux и macOS)
-  psiphon КОМАНДА     Нейросети через Psiphon: install | status | profile | region CC|auto | restart | log | uninstall [--restore-old]
+  psiphon КОМАНДА     Нейросети через Psiphon: install | status | profile | region CC|auto | restart | log | uninstall [--restore-old] | cleanup-old
   self-install        Установить эту команду глобально как 'mynode'
   update              Обновить локальную копию до текущей версии из репозитория
   help                Эта справка
@@ -283,6 +285,7 @@ BMENU
  22) Что вписать в профиль ноды                 нет
  23) Сменить страну выхода                      нет
  24) Удалить                                    нет
+ 25) Удалить остатки psiphon32 (manual32)       нет
   0) Выход
 SMENU
         c="$(ask 'Номер: ')"
@@ -338,6 +341,9 @@ SMENU
                     else
                         ( cmd_psiphon uninstall )
                     fi
+                else warn "Отменено."; fi ;;
+            25) if [[ "$(ask 'Удалить остатки psiphon32 (manual32) насовсем? Введите YES: ')" == "YES" ]]; then
+                    ( cmd_psiphon cleanup-old )
                 else warn "Отменено."; fi ;;
             0|q|"") return 0 ;;
             *)  warn "Нет такого пункта." ;;

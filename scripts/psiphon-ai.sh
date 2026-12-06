@@ -1,6 +1,11 @@
 #!/usr/bin/env bash
 # =============================================================================
-#  psiphon-ai — выход нейросетей через Psiphon (v1.1)
+#  psiphon-ai — выход нейросетей через Psiphon (v1.2)
+#
+#  v1.2: команда cleanup-old — удалить остатки psiphon32 (manual32), если наш
+#  Psiphon работает. Повторный install (обновление) перезапускает службу — новый клиент
+#  и конфиг начинают работать сразу; старый psiphon32 трогается, только если
+#  он ещё включён.
 #
 #  v1.1: psiphon-ai status — диагностика с причинами: служба, часы, доступ
 #  к s3, туннель, страна выхода, Gemini/ChatGPT, связь Xray → Psiphon.
@@ -30,6 +35,7 @@
 #    psiphon-ai restart           перезапустить туннель
 #    psiphon-ai log               журнал сторожа
 #    psiphon-ai uninstall [--restore-old]   удалить (и вернуть старый psiphon32)
+#    psiphon-ai cleanup-old       удалить остатки старого psiphon32 (manual32)
 #    psiphon-ai watch             проверка для таймера (вручную не нужна)
 #
 #  Зависит только от Psiphon: параметры сети ниже — публичные параметры
@@ -236,7 +242,7 @@ cmd_install() {
     fi
 
     # Старый psiphon32 (manual32): забираем его порт, чтобы профиль в панели не менять
-    if [ -f /etc/systemd/system/psiphon32.service ]; then
+    if systemctl is-enabled --quiet psiphon32.service 2>/dev/null || systemctl is-active --quiet psiphon32.service 2>/dev/null; then
         old_env=/etc/psiphon32/env
         local old_listen
         old_listen="$( (. "$old_env" 2>/dev/null; echo "${LISTEN:-lo}") )"
@@ -345,7 +351,9 @@ OnUnitActiveSec=5min
 WantedBy=timers.target
 UNITEOF
     systemctl daemon-reload
-    systemctl enable --now "$UNIT" >/dev/null 2>&1 || die "служба $UNIT не запустилась"
+    systemctl enable "$UNIT" >/dev/null 2>&1
+    # restart, а не start: при обновлении служба уже работает со старым клиентом и конфигом
+    systemctl restart "$UNIT" >/dev/null 2>&1 || die "служба $UNIT не запустилась"
     ok "служба $UNIT запущена"
 
     hdr "Подбор страны выхода"
@@ -553,6 +561,44 @@ cmd_watch() {
     if [ -f "$LOG" ] && [ "$(wc -l < "$LOG")" -gt 2500 ]; then tail -n 2000 "$LOG" > "$LOG.tmp" && mv -f "$LOG.tmp" "$LOG"; fi
 }
 
+# Удалить остатки psiphon32 (manual32) после перехода на psiphon-ai.
+# Удаляется, только если наш Psiphon работает: иначе у нейросетей не останется выхода.
+cmd_cleanup_old() {
+    need_root cleanup-old; load_env
+    local u found=0 p
+    local units="psiphon32-watch.timer psiphon32-watch.service psiphon32.service psiphon32-net.service"
+    local paths="/etc/psiphon32 /usr/local/lib/psiphon32 /var/lib/psiphon32 /var/lib/psiphon32-watch /var/lib/psiphon32-profile /usr/local/sbin/psiphon32"
+    for u in $units; do [ -f "/etc/systemd/system/$u" ] && found=1; done
+    for p in $paths; do [ -e "$p" ] && found=1; done
+    id psiphon32 >/dev/null 2>&1 && found=1
+    [ "$found" = 1 ] || { ok "остатков psiphon32 нет — чистить нечего"; return 0; }
+
+    systemctl is-active --quiet psiphon32.service \
+        && die "старый psiphon32 сейчас работает — сначала поставьте наш (mynode → 20), он его выключит"
+    systemctl is-active --quiet "$UNIT" \
+        || die "psiphon-ai не работает — без него старый удалять нельзя: у нейросетей не останется выхода (mynode → 21)"
+    tunnel_alive \
+        || die "туннель psiphon-ai сейчас не отвечает — разберитесь (mynode → 21), старый пусть пока лежит запасным"
+
+    for u in $units; do systemctl disable --now "$u" >/dev/null 2>&1; rm -f "/etc/systemd/system/$u"; done
+    systemctl daemon-reload
+    systemctl reset-failed psiphon32.service psiphon32-watch.service >/dev/null 2>&1
+    ip link del psi32 >/dev/null 2>&1
+    for p in $paths; do rm -rf "$p"; done
+    id psiphon32 >/dev/null 2>&1 && userdel psiphon32 >/dev/null 2>&1
+    ok "psiphon32 удалён: службы, файлы, пользователь"
+
+    # Общие папки manual32 — только если от него не осталось других программ (например, warp32)
+    if compgen -G '/etc/systemd/system/*warp32*' >/dev/null || [ -e /usr/local/sbin/warp32 ] || [ -d /etc/warp32 ]; then
+        info "на сервере есть warp32 (тоже manual32) — общие папки /etc/manual32, /var/log/manual32 оставляю"
+    else
+        rm -rf /etc/manual32 /var/log/manual32 /root/manual32-backups
+        ok "общие папки manual32 удалены"
+    fi
+    if [ -f "$ENVF" ]; then set_env REPLACED ""; fi
+    logw "остатки psiphon32 удалены"
+}
+
 cmd_uninstall() {
     need_root uninstall
     systemctl disable --now "$WTIMER" "$UNIT" >/dev/null 2>&1
@@ -577,6 +623,7 @@ case "${1:-}" in
     log)       [ -s "$LOG" ] && tail -n 40 "$LOG" || echo "Журнал пуст: $LOG" ;;
     watch)     cmd_watch ;;
     uninstall) shift; cmd_uninstall "${1:-}" ;;
+    cleanup-old) cmd_cleanup_old ;;
     -h|--help|help) awk 'NR > 1 && /^#/ {sub(/^# ?/, ""); print; next} NR > 1 {exit}' "$0" ;;
     *) die "Неизвестная команда: $1 (справка: psiphon-ai help)" ;;
 esac
