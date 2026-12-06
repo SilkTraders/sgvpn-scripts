@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
 # =============================================================================
-#  psiphon-ai — выход нейросетей через Psiphon (v1)
+#  psiphon-ai — выход нейросетей через Psiphon (v1.1)
+#
+#  v1.1: psiphon-ai status — диагностика с причинами: служба, часы, доступ
+#  к s3, туннель, страна выхода, Gemini/ChatGPT, связь Xray → Psiphon.
 #
 #  Зачем: Gemini, ChatGPT, Claude и другие нейросети не пускают адреса
 #  дата-центров и часть стран. Psiphon даёт выход через свою сеть в нужной
@@ -21,7 +24,7 @@
 #
 #  Команды:
 #    psiphon-ai install [--region "DE NL"] [--port 1080] [--force]
-#    psiphon-ai status            состояние, страна выхода, доступ к нейросетям
+#    psiphon-ai status            диагностика: что работает, что нет и почему
 #    psiphon-ai profile           что вписать в профиль ноды в панели
 #    psiphon-ai region CC|auto    сменить страну выхода (auto — подобрать)
 #    psiphon-ai restart           перезапустить туннель
@@ -361,32 +364,104 @@ UNITEOF
     echo ""
 }
 
+# Последние строки журнала службы, похожие на ошибки (Psiphon пишет события в stderr)
+svc_errors() {
+    journalctl -u "$UNIT" -n 200 --no-pager -o cat 2>/dev/null \
+        | grep -iE 'error|fail|alert|denied|refused|timeout' | tail -n "${1:-3}" | cut -c1-200
+}
+
+# Диагностика: не только «работает / нет», но и почему.
+# Порядок — от сервера к нейросетям: служба → интернет сервера → туннель →
+# выход → нейросети → связь Xray с Psiphon.
 cmd_status() {
     need_root status; load_env
     [ -x "$BIN" ] || die "psiphon-ai не установлен: mynode psiphon install"
-    hdr "Служба"
-    if systemctl is-active --quiet "$UNIT"; then ok "работает с $(systemctl show -p ActiveEnterTimestamp --value "$UNIT")"
-    else warn "служба не работает: psiphon-ai restart"; fi
-    if systemctl is-active --quiet "$WTIMER"; then ok "сторож включён"; else warn "сторож выключен: systemctl enable --now $WTIMER"; fi
-    info "SOCKS5: 127.0.0.1:$PORT, страна по настройке: ${REGION:-любая}, список: $REGIONS"
-    hdr "Выход"
-    if ! tunnel_alive; then warn "туннель не отвечает"; return 1; fi
-    local e; e="$(exit_info)"; ok "туннель работает, выход: IP ${e% *}, страна ${e#* }"
-    hdr "Нейросети через туннель"
-    local g o
-    g="$(gemini_check)"
-    case "$g" in
-        ok*)  ok "Gemini: доступен (Google видит страну ${g#ok })" ;;
-        bad*) warn "Gemini: не пускает — ${g#bad }. Сменить страну: psiphon-ai region auto" ;;
-        *)    warn "Gemini: не ответил вовремя" ;;
-    esac
-    o="$(openai_check)"
-    case "$o" in
-        401|200) ok "ChatGPT (API): доступен" ;;
-        403)     warn "ChatGPT (API): страна не поддерживается (403)" ;;
-        *)       warn "ChatGPT (API): ответ ${o:-нет}" ;;
-    esac
+    local problems=0
+    bad() { warn "$*"; problems=$((problems + 1)); }
+
+    hdr "Служба Psiphon"
+    if systemctl is-active --quiet "$UNIT"; then
+        ok "работает с $(systemctl show -p ActiveEnterTimestamp --value "$UNIT")"
+        local nr; nr="$(systemctl show -p NRestarts --value "$UNIT" 2>/dev/null)"
+        [ "${nr:-0}" -gt 3 ] && bad "служба падала и перезапускалась $nr раз — причины ниже, в ошибках журнала"
+    else
+        bad "служба не работает ($(systemctl is-active "$UNIT" 2>/dev/null))"
+        if ss -tlnH "sport = :$PORT" | grep -q .; then
+            bad "порт $PORT занят другой программой: $(ss -tlnpH "sport = :$PORT" | grep -oE 'users:\(\("[^"]+' | cut -d'"' -f2 | head -1)"
+        fi
+    fi
+    if ss -tlnpH "sport = :$PORT" 2>/dev/null | grep -q psiphon; then ok "слушает 127.0.0.1:$PORT"
+    elif systemctl is-active --quiet "$UNIT"; then bad "служба запущена, но порт $PORT не слушает (клиент ещё стартует или упал)"; fi
+    if systemctl is-active --quiet "$WTIMER"; then ok "сторож включён"
+    else bad "сторож выключен — включить: systemctl enable --now $WTIMER"; fi
+    info "страна по настройке: ${REGION:-любая}, порядок перебора: $REGIONS"
+
+    hdr "Сервер: что нужно Psiphon"
+    local tr ts skew
+    tr="$(curl -s --max-time 10 https://www.cloudflare.com/cdn-cgi/trace 2>/dev/null)"
+    ts="$(printf '%s' "$tr" | sed -n 's/^ts=\([0-9]*\).*/\1/p')"
+    if [ -z "$tr" ]; then
+        bad "сервер не выходит в интернет напрямую (Cloudflare не ответил)"
+    else
+        ok "интернет на сервере есть"
+        if [ -n "$ts" ]; then
+            skew=$(( $(date +%s) - ts )); skew="${skew#-}"
+            if [ "$skew" -gt 60 ]; then bad "часы сервера отстают или спешат на ${skew} с — Psiphon может не подключаться (проверить: timedatectl)"
+            else ok "часы точные (расхождение ${skew} с)"; fi
+        fi
+    fi
+    if curl -s -o /dev/null --max-time 15 https://s3.amazonaws.com/; then ok "s3.amazonaws.com открывается — Psiphon получит список своих серверов"
+    else bad "s3.amazonaws.com не открывается — Psiphon не может скачать список серверов (спросить хостера)"; fi
+
+    hdr "Туннель и выход"
+    if ! tunnel_alive; then
+        bad "туннель не отвечает"
+        info "после запуска Psiphon подключается до 1–2 минут — если только что перезапускали, подождите"
+        info "не помогает: psiphon-ai region auto (другая страна) или psiphon-ai restart"
+    else
+        local e; e="$(exit_info)"
+        ok "туннель работает, выход: IP ${e% *}, страна ${e#* }"
+        in_list "${e#* }" "$DENY_CC" && bad "страна выхода ${e#* } — нейросети её не пускают: psiphon-ai region auto"
+
+        hdr "Нейросети через туннель"
+        local g o
+        g="$(gemini_check)"
+        case "$g" in
+            ok*)  ok "Gemini: пускает (Google видит страну ${g#ok })" ;;
+            bad*) bad "Gemini: не пускает — ${g#bad }. Сменить страну: psiphon-ai region auto" ;;
+            *)    bad "Gemini: не ответил за 25 с — туннель медленный или Google тормозит" ;;
+        esac
+        o="$(openai_check)"
+        case "$o" in
+            401|200) ok "ChatGPT (API): пускает" ;;
+            403)     bad "ChatGPT (API): страна не поддерживается (403) — сменить страну: psiphon-ai region auto" ;;
+            *)       bad "ChatGPT (API): ответ ${o:-нет ответа}" ;;
+        esac
+    fi
+
+    hdr "Связь Xray → Psiphon"
+    if command -v docker >/dev/null && docker inspect remnanode >/dev/null 2>&1; then
+        if [ "$(docker inspect -f '{{.HostConfig.NetworkMode}}' remnanode)" = host ]; then ok "remnanode в сети хоста — видит 127.0.0.1:$PORT"
+        else bad "remnanode НЕ в сети хоста — Xray не достанет до 127.0.0.1:$PORT (нужен network_mode: host)"; fi
+    else
+        info "контейнер remnanode не найден"
+    fi
+    # Плагин фильтра исходящих в ноде Remnawave может резать обращения к 127.0.0.0/8
+    if command -v nft >/dev/null && nft list set ip remnanode egress-filter-ip 2>/dev/null | grep -qE '127\.0\.0\.(0/8|1)'; then
+        bad "фильтр исходящих ноды (nftables remnanode) режет 127.0.0.0/8 — Xray не достанет до Psiphon"
+    fi
+    local conns
+    conns="$(ss -tnH state established "( dport = :$PORT )" 2>/dev/null | grep -c '127.0.0.1')"
+    if [ "${conns:-0}" -gt 0 ]; then ok "сейчас через Psiphon идёт $conns соединений — Xray отправляет туда нейросети"
+    else info "сейчас соединений Xray → Psiphon нет. Если клиенты пользуются нейросетями, а здесь всегда 0 — в профиле ноды нет psiphon-out или правила (пункт 22)"; fi
+
+    local errs; errs="$(svc_errors 3)"
+    if [ -n "$errs" ]; then hdr "Последние ошибки в журнале Psiphon"; printf '%s\n' "$errs" | sed 's/^/  /'; fi
     if [ -s "$LOG" ]; then hdr "Последние записи сторожа"; tail -n 5 "$LOG" | sed 's/^/  /'; fi
+
+    hdr "Итог"
+    if [ "$problems" -eq 0 ]; then echo "  ✅ Всё работает"
+    else echo "  ⚠️  Проблем: $problems (строки с ⚠️ выше — там же, что делать)"; fi
     echo ""
 }
 
@@ -502,6 +577,6 @@ case "${1:-}" in
     log)       [ -s "$LOG" ] && tail -n 40 "$LOG" || echo "Журнал пуст: $LOG" ;;
     watch)     cmd_watch ;;
     uninstall) shift; cmd_uninstall "${1:-}" ;;
-    -h|--help|help) sed -n '2,33p' "$0" | sed 's/^# \{0,1\}//' ;;
+    -h|--help|help) awk 'NR > 1 && /^#/ {sub(/^# ?/, ""); print; next} NR > 1 {exit}' "$0" ;;
     *) die "Неизвестная команда: $1 (справка: psiphon-ai help)" ;;
 esac
