@@ -1,6 +1,10 @@
 #!/usr/bin/env bash
 # =============================================================================
-#  psiphon-ai — выход нейросетей через Psiphon (v1.6)
+#  psiphon-ai — выход нейросетей через Psiphon (v1.7)
+#
+#  v1.7: проверка Gemini учитывает код ответа страницы. Раньше ответ 403
+#  («Google не пускает этот выход») считался нормой, потому что страница
+#  была непустой и без капчи — так было 06.12 на ноде ava, выход DE.
 #
 #  v1.6: проверка Gemini вопросом убрана — гостю без аккаунта Google ставит
 #  капчу на вопрос даже на исправном выходе (06.12, нода aeza: клиенты через NL
@@ -180,17 +184,22 @@ exit_info() {
 # aeza: через выход NL клиенты получают ответы Gemini, а запрос скрипта уходит
 # на google.com/sorry. Такая проверка зря меняла бы хорошие страны.
 gemini_check() {
-    local page url body cc
+    local page url code body cc
     page="$(via 25 -L --compressed -H 'Accept-Language: ru-RU,ru;q=0.9,en;q=0.8' \
-            -w '\n%{url_effective}' https://gemini.google.com/app 2>/dev/null)"
+            -w '\n%{http_code} %{url_effective}' https://gemini.google.com/app 2>/dev/null)"
     url="${page##*$'\n'}"; body="${page%$'\n'*}"
+    code="${url%% *}"; url="${url#* }"
     case "$url" in *"/sorry/"*|*google_abuse*) echo "bad капча Google"; return ;; esac
+    case "$code" in
+        200) ;;
+        ""|000|5??) echo "down"; return ;;                       # нет ответа или сбой у Google — не повод менять страну
+        *)  echo "bad Google не пускает этот выход (HTTP $code)"; return ;;   # 403, 429 и прочие отказы
+    esac
     [ -n "$body" ] || { echo "down"; return; }
     cc="$(printf '%s' "$body" | grep -oE '200,"[A-Z]{3}"' | head -1 | grep -oE '[A-Z]{3}')"
     if [ -n "$cc" ] && in_list "$cc" "$GEMINI_DENY"; then echo "bad страна $cc"; return; fi
     echo "ok ${cc:-?}"
 }
-
 # ChatGPT API без ключа: 401 — доступен, 403 — страна не поддерживается
 openai_check() { via 15 -o /dev/null -w '%{http_code}' https://api.openai.com/v1/models 2>/dev/null; }
 
@@ -507,6 +516,7 @@ cmd_status() {
         local g o
         g="$(gemini_check)"
         case "$g" in
+            "ok ?") ok "Gemini: страница открывается (какую страну видит Google — на странице не указано)" ;;
             ok*)  ok "Gemini: пускает (Google видит страну ${g#ok })" ;;
             bad*) bad "Gemini: не пускает — ${g#bad }. Сменить страну: psiphon-ai region auto" ;;
             *)    bad "Gemini: не ответил за 25 с — туннель медленный или Google тормозит" ;;
