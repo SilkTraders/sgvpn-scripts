@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
 # =============================================================================
-#  psiphon-ai — выход нейросетей через Psiphon (v1.7)
+#  psiphon-ai — выход нейросетей через Psiphon (v1.8)
+#
+#  v1.8: что вписать в профиль ноды печатает routes (mynode → 17): там же
+#  выбирается, какие нейросети и сайты идут через Psiphon, а какие через WARP.
 #
 #  v1.7: проверка Gemini учитывает код ответа страницы. Раньше ответ 403
 #  («Google не пускает этот выход») считался нормой, потому что страница
@@ -53,7 +56,7 @@
 #  Команды:
 #    psiphon-ai install [--region "DE NL"] [--port 1080] [--force]
 #    psiphon-ai status            диагностика: что работает, что нет и почему
-#    psiphon-ai profile           что вписать в профиль ноды в панели
+#    psiphon-ai profile           (перенесено: mynode → 17, mynode routes profile)
 #    psiphon-ai region CC|auto    сменить страну выхода (auto — подобрать)
 #    psiphon-ai restart           перезапустить туннель
 #    psiphon-ai log               журнал сторожа
@@ -102,23 +105,6 @@ MAX_ROT_DAY=24          # не больше 24 смен страны в сутк
 BAD_LIMIT=2             # страну меняем после 2 плохих проверок Gemini подряд
 FULL_EVERY=290          # проверка Gemini — раз в 5 минут (таймер раз в минуту)
 DEAD_COOLDOWN=180       # мёртвый туннель перезапускаем не чаще раза в 3 минуты
-
-# Домены нейросетей: этот трафик Xray отправит в Psiphon (psiphon-ai profile)
-AI_DOMAINS="gemini.google.com gemini.google gemini.gstatic.com bard.google.com
-geminiweb-pa.clients6.google.com geminiweb-pa.clients.google.com robinfrontend-pa.googleapis.com
-geminipersonalization-pa.googleapis.com proactivebackend-pa.googleapis.com geller-pa.googleapis.com
-speechs3proto2-pa.googleapis.com aistudio.google.com ai.studio makersuite.google.com
-alkalimakersuite-pa.clients6.google.com webchannel-alkalimakersuite-pa.clients6.google.com
-alkalicore-pa.clients6.google.com generativelanguage.googleapis.com ai.google.dev generativeai.google
-notebooklm.google.com notebooklm.google notebooklm-pa.googleapis.com notebooklm.googleapis.com
-labstailwind.pa.googleapis.com labs.google labs.google.com aisandbox-pa.googleapis.com
-aitestkitchen.withgoogle.com stitch.withgoogle.com flow.google flow.google.com opal.google opal.google.com
-jules.google jules.google.com deepmind.google deepmind.com antigravity.google antigravity-pa.googleapis.com
-antigravity.googleapis.com cloudcode-pa.googleapis.com daily-cloudcode-pa.googleapis.com
-cloudaicompanion.googleapis.com
-openai.com chatgpt.com chat.com oaistatic.com oaiusercontent.com sora.com
-claude.ai claude.com anthropic.com
-perplexity.ai pplx.ai grok.com x.ai copilot.microsoft.com elevenlabs.io"
 
 C_OK=$'\e[32m'; C_WARN=$'\e[33m'; C_ERR=$'\e[31m'; C_OFF=$'\e[0m'
 [ -t 1 ] || { C_OK=; C_WARN=; C_ERR=; C_OFF=; }
@@ -448,7 +434,7 @@ UNITEOF
 
     hdr "Готово"
     echo "  Проверка:              psiphon-ai status"
-    echo "  Что вписать в профиль: psiphon-ai profile"
+    echo "  Что вписать в профиль: mynode → 17"
     [ -n "$old_env" ] && echo "  Адрес прежний (127.0.0.1:$PORT) — профиль в панели менять не нужно."
     echo ""
 }
@@ -543,7 +529,7 @@ cmd_status() {
     local conns
     conns="$(ss -tnH state established "( dport = :$PORT )" 2>/dev/null | grep -c '127.0.0.1')"
     if [ "${conns:-0}" -gt 0 ]; then ok "сейчас через Psiphon идёт $conns соединений — Xray отправляет туда нейросети"
-    else info "сейчас соединений Xray → Psiphon нет. Если клиенты пользуются нейросетями, а здесь всегда 0 — в профиле ноды нет psiphon-out или правила (пункт 22)"; fi
+    else info "сейчас соединений Xray → Psiphon нет. Если клиенты пользуются нейросетями, а здесь всегда 0 — в профиле ноды нет psiphon-out или правила (mynode → 17)"; fi
 
     local errs; errs="$(svc_errors 3)"
     if [ -n "$errs" ]; then hdr "Последние ошибки в журнале Psiphon"; printf '%s\n' "$errs" | sed 's/^/  /'; fi
@@ -556,43 +542,8 @@ cmd_status() {
 }
 
 cmd_profile() {
-    load_env
-    local d list="" first=1
-    for d in $AI_DOMAINS; do
-        if [ "$first" = 1 ]; then list="\"domain:$d\""; first=0; else list="$list, \"domain:$d\""; fi
-    done
-    cat <<PROFILE
-
-Что вписать в профиль ноды (Remnawave → Config Profiles):
-
-1) В "outbounds" — новый выход (если его ещё нет):
-
-    {
-      "tag": "psiphon-out",
-      "protocol": "socks",
-      "settings": { "servers": [ { "address": "127.0.0.1", "port": $PORT } ] }
-    }
-
-2) В "routing" → "rules" — ДВА правила, в этом порядке, ВЫШЕ остальных правил
-   с доменами (после правил блокировки private/рекламы/торрентов):
-
-    {
-      "domain": [ $list ],
-      "network": "udp",
-      "outboundTag": "BLOCK"
-    },
-    {
-      "domain": [ $list ],
-      "network": "tcp",
-      "outboundTag": "psiphon-out"
-    }
-
-Зачем первое правило: браузеры ходят к Google и ChatGPT ещё и по QUIC (UDP).
-Без блока UDP этот трафик ушёл бы мимо Psiphon напрямую с адреса сервера —
-нейросеть увидела бы дата-центр и отказала. Заблокированный QUIC браузер сам
-заменяет на обычный TCP, а TCP уходит в Psiphon.
-Выход "BLOCK" (blackhole) в стандартном профиле уже есть.
-PROFILE
+    echo "Что вписать в профиль ноды, теперь печатает: mynode → 17  (или: mynode routes profile)."
+    echo "Там же спросит, какие нейросети и сайты пускать через Psiphon, а какие через WARP."
 }
 
 cmd_region() {
@@ -675,11 +626,11 @@ cmd_cleanup_old() {
     [ "$found" = 1 ] || { ok "остатков psiphon32 нет — чистить нечего"; return 0; }
 
     systemctl is-active --quiet psiphon32.service \
-        && die "старый psiphon32 сейчас работает — сначала поставьте наш (mynode → 20), он его выключит"
+        && die "старый psiphon32 сейчас работает — сначала поставьте наш (mynode → 19), он его выключит"
     systemctl is-active --quiet "$UNIT" \
-        || die "psiphon-ai не работает — без него старый удалять нельзя: у нейросетей не останется выхода (mynode → 21)"
+        || die "psiphon-ai не работает — без него старый удалять нельзя: у нейросетей не останется выхода (mynode → 16)"
     tunnel_alive \
-        || die "туннель psiphon-ai сейчас не отвечает — разберитесь (mynode → 21), старый пусть пока лежит запасным"
+        || die "туннель psiphon-ai сейчас не отвечает — разберитесь (mynode → 16), старый пусть пока лежит запасным"
 
     for u in $units; do systemctl disable --now "$u" >/dev/null 2>&1; rm -f "/etc/systemd/system/$u"; done
     systemctl daemon-reload

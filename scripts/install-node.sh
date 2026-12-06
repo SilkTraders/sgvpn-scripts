@@ -1,11 +1,18 @@
 #!/usr/bin/env bash
 # =============================================================================
-#  MASTER-СКРИПТ ПОДГОТОВКИ НОДЫ  (v6.3)
+#  MASTER-СКРИПТ ПОДГОТОВКИ НОДЫ  (v6.4)
+#
+#  Изменения v6.4 против v6.3:
+#   - Мост и самостоятельная нода (роли 2 и 3): в конце установки сами
+#     ставятся Psiphon (scripts/psiphon-ai.sh, выход для Gemini) и WARP
+#     (scripts/warp-out.sh, выход для отдельных сайтов). Трафик они не
+#     забирают, пока в профиль ноды не вписан текст из mynode → 17.
+#     Если что-то не поставилось — установка ноды не прерывается.
 #
 #  Изменения v6.3 против v6.2:
 #   - Мост и самостоятельная нода (роли 2 и 3): в отчёте и в последних строках
 #     установки — напоминание поставить выход нейросетей через Psiphon
-#     (mynode → 20, scripts/psiphon-ai.sh).
+#     (scripts/psiphon-ai.sh).
 #
 #  Изменения v6.2 против v6.1:
 #   - bridge-check больше не встроен в скрипт: ставится из репозитория
@@ -1037,10 +1044,10 @@ echo "bridge-allow -d <IP>          закрыть порт моста для н
 echo ""
 fi
 if [ "$NODE_ROLE" != "1" ]; then
-echo "--- Нейросети (Gemini, ChatGPT, Claude…) — эта нода выходит в интернет ---"
-echo "mynode → 20                   поставить выход нейросетей через Psiphon"
-echo "mynode → 21                   проверить: что не работает и почему"
-echo "mynode → 22                   что вписать в профиль ноды в панели"
+echo "--- Нейросети и отдельные сайты (Psiphon и WARP ставятся в конце установки) ---"
+echo "mynode → 16                   проверка Psiphon и WARP"
+echo "mynode → 17                   текст для профиля ноды: что через Psiphon / WARP"
+echo "                              (по умолчанию: Gemini → Psiphon, через WARP — ничего)"
 echo ""
 fi
 echo "--- Контейнер ноды (папка /opt/remnanode) ---"
@@ -1144,6 +1151,27 @@ docker compose up -d
 
 say "Контейнер запущен. Отчёт: $REPORT"
 say "Диагностика: node-check"
+# --- Psiphon и WARP: мост и нода прямого выхода ---
+# Скачиваем скрипт из репозитория во временный файл и запускаем. Сбой здесь
+# установку ноды не прерывает: нода уже работает, Psiphon и WARP можно
+# поставить позже из меню (mynode → 19 / 20).
+run_repo_script() {   # run_repo_script scripts/x.sh аргументы…
+    local path="$1" tmp rc; shift
+    tmp="$(mktemp)"
+    if curl -fsSL --max-time 30 -o "$tmp" "$RAW_BASE/$path" 2>/dev/null \
+       || curl -fsSL --max-time 30 -o "$tmp" "$MIRROR_BASE/$path" 2>/dev/null; then
+        if bash "$tmp" "$@"; then rc=0; else rc=$?; fi
+    else
+        rc=1
+    fi
+    rm -f "$tmp"
+    return "$rc"
+}
 if [ "$NODE_ROLE" != "1" ]; then
-    warn "Следующий шаг: выход нейросетей через Psiphon — mynode → 20, потом 22 (вписать в профиль ноды)"
+    echo ""
+    say "Psiphon (выход для Gemini) и WARP (выход для отдельных сайтов)..."
+    run_repo_script scripts/psiphon-ai.sh install || warn "Psiphon не поставился — позже: mynode → 19"
+    run_repo_script scripts/warp-out.sh install   || warn "WARP не поставился — позже: mynode → 20"
+    echo ""
+    warn "Последний шаг: mynode → 17 — текст для профиля ноды (Gemini через Psiphon). Вставьте его в профиль в панели."
 fi
