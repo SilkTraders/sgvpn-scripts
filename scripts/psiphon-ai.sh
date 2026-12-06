@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
 # =============================================================================
-#  psiphon-ai — выход нейросетей через Psiphon (v1.2)
+#  psiphon-ai — выход нейросетей через Psiphon (v1.3)
+#
+#  v1.3: profile печатает два правила (UDP нейросетей в BLOCK, TCP в Psiphon)
+#  и полный список доменов Google AI.
 #
 #  v1.2: команда cleanup-old — удалить остатки psiphon32 (manual32), если наш
 #  Psiphon работает. Повторный install (обновление) перезапускает службу — новый клиент
@@ -78,10 +81,18 @@ MAX_ROT_DAY=24          # не больше 24 смен страны в сутк
 DEAD_LIMIT=2            # туннель мёртв 2 проверки подряд — перезапуск
 
 # Домены нейросетей: этот трафик Xray отправит в Psiphon (psiphon-ai profile)
-AI_DOMAINS="gemini.google.com gemini.google bard.google.com aistudio.google.com ai.google.dev
-makersuite.google.com generativelanguage.googleapis.com alkalimakersuite-pa.clients6.google.com
-robinfrontend-pa.googleapis.com geminiweb-pa.clients6.google.com notebooklm.google.com notebooklm.google
-labs.google deepmind.google
+AI_DOMAINS="gemini.google.com gemini.google gemini.gstatic.com bard.google.com
+geminiweb-pa.clients6.google.com geminiweb-pa.clients.google.com robinfrontend-pa.googleapis.com
+geminipersonalization-pa.googleapis.com proactivebackend-pa.googleapis.com geller-pa.googleapis.com
+speechs3proto2-pa.googleapis.com aistudio.google.com ai.studio makersuite.google.com
+alkalimakersuite-pa.clients6.google.com webchannel-alkalimakersuite-pa.clients6.google.com
+alkalicore-pa.clients6.google.com generativelanguage.googleapis.com ai.google.dev generativeai.google
+notebooklm.google.com notebooklm.google notebooklm-pa.googleapis.com notebooklm.googleapis.com
+labstailwind.pa.googleapis.com labs.google labs.google.com aisandbox-pa.googleapis.com
+aitestkitchen.withgoogle.com stitch.withgoogle.com flow.google flow.google.com opal.google opal.google.com
+jules.google jules.google.com deepmind.google deepmind.com antigravity.google antigravity-pa.googleapis.com
+antigravity.googleapis.com cloudcode-pa.googleapis.com daily-cloudcode-pa.googleapis.com
+cloudaicompanion.googleapis.com
 openai.com chatgpt.com chat.com oaistatic.com oaiusercontent.com sora.com
 claude.ai claude.com anthropic.com
 perplexity.ai pplx.ai grok.com x.ai copilot.microsoft.com elevenlabs.io"
@@ -483,7 +494,7 @@ cmd_profile() {
 
 Что вписать в профиль ноды (Remnawave → Config Profiles):
 
-1) В "outbounds" — новый выход:
+1) В "outbounds" — новый выход (если его ещё нет):
 
     {
       "tag": "psiphon-out",
@@ -491,15 +502,25 @@ cmd_profile() {
       "settings": { "servers": [ { "address": "127.0.0.1", "port": $PORT } ] }
     }
 
-2) В "routing" → "rules" — правило ВЫШЕ остальных правил с доменами:
+2) В "routing" → "rules" — ДВА правила, в этом порядке, ВЫШЕ остальных правил
+   с доменами (после правил блокировки private/рекламы/торрентов):
 
     {
-      "type": "field",
       "domain": [ $list ],
+      "network": "udp",
+      "outboundTag": "BLOCK"
+    },
+    {
+      "domain": [ $list ],
+      "network": "tcp",
       "outboundTag": "psiphon-out"
     }
 
-Если в профиле уже есть psiphon-out (от psiphon32) на 127.0.0.1:$PORT — менять ничего не нужно.
+Зачем первое правило: браузеры ходят к Google и ChatGPT ещё и по QUIC (UDP).
+Без блока UDP этот трафик ушёл бы мимо Psiphon напрямую с адреса сервера —
+нейросеть увидела бы дата-центр и отказала. Заблокированный QUIC браузер сам
+заменяет на обычный TCP, а TCP уходит в Psiphon.
+Выход "BLOCK" (blackhole) в стандартном профиле уже есть.
 PROFILE
 }
 
