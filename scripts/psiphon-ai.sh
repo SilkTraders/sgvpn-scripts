@@ -1,6 +1,18 @@
 #!/usr/bin/env bash
 # =============================================================================
-#  psiphon-ai — выход нейросетей через Psiphon (v1.3)
+#  psiphon-ai — выход нейросетей через Psiphon (v1.5)
+#
+#  v1.5: Gemini проверяется настоящим вопросом (как в веб-версии), а не только
+#  по стране на странице. Если сам способ перестал работать — оценка по стране,
+#  отметка в журнале раз в сутки.
+#
+#  v1.4: сторож раз в минуту проверяет туннель (повтор через 10 с, перезапуск
+#  не чаще раза в 3 минуты), Gemini — раз в 5 минут; страну меняет после
+#  двух плохих проверок подряд, а не после одной. Запасные адреса списка
+#  серверов Psiphon. Обновление без простоя, если ничего не изменилось, и
+#  откат на прежнюю версию, если новая не поднялась. Psiphon уступает
+#  процессор и память Xray. uninstall не даёт сломать профиль ноды.
+#  Блокировка от одновременного запуска команд.
 #
 #  v1.3: profile печатает два правила (UDP нейросетей в BLOCK, TCP в Psiphon)
 #  и полный список доменов Google AI.
@@ -22,8 +34,8 @@
 #      зафиксирована и сверяется по SHA-256;
 #    - службу psiphon-ai: SOCKS5 на 127.0.0.1:1080, только для Xray,
 #      из интернета недоступен;
-#    - сторожа psiphon-ai-watch: раз в 5 минут проверяет туннель и Gemini,
-#      при отказе сам меняет страну выхода;
+#    - сторожа psiphon-ai-watch: раз в минуту проверяет туннель, раз
+#      в 5 минут — Gemini; при отказе сам меняет страну выхода;
 #    - команду psiphon-ai для управления.
 #  Файрвол, маршруты, DNS, Docker и конфиг Xray НЕ трогает: что вписать
 #  в профиль ноды, печатает команда "psiphon-ai profile".
@@ -37,7 +49,7 @@
 #    psiphon-ai region CC|auto    сменить страну выхода (auto — подобрать)
 #    psiphon-ai restart           перезапустить туннель
 #    psiphon-ai log               журнал сторожа
-#    psiphon-ai uninstall [--restore-old]   удалить (и вернуть старый psiphon32)
+#    psiphon-ai uninstall [--restore-old] [--force]   удалить (и вернуть старый psiphon32)
 #    psiphon-ai cleanup-old       удалить остатки старого psiphon32 (manual32)
 #    psiphon-ai watch             проверка для таймера (вручную не нужна)
 #
@@ -71,6 +83,7 @@ USR=psiphonai
 UNIT=psiphon-ai.service
 WUNIT=psiphon-ai-watch.service
 WTIMER=psiphon-ai-watch.timer
+LOCK=/run/psiphon-ai.lock
 
 # --- Настройки по умолчанию ---------------------------------------------------
 DEFAULT_REGIONS="DE NL FR SE CH AT GB US"
@@ -78,7 +91,9 @@ DENY_CC="RU BY CN HK MO IR KP SY CU VE"        # выход в этих стра
 GEMINI_DENY="RUS BLR CHN HKG MAC IRN PRK SYR CUB VEN"
 COOLDOWN=600            # не менять страну чаще, чем раз в 10 минут
 MAX_ROT_DAY=24          # не больше 24 смен страны в сутки
-DEAD_LIMIT=2            # туннель мёртв 2 проверки подряд — перезапуск
+BAD_LIMIT=2             # страну меняем после 2 плохих проверок Gemini подряд
+FULL_EVERY=290          # проверка Gemini — раз в 5 минут (таймер раз в минуту)
+DEAD_COOLDOWN=180       # мёртвый туннель перезапускаем не чаще раза в 3 минуты
 
 # Домены нейросетей: этот трафик Xray отправит в Psiphon (psiphon-ai profile)
 AI_DOMAINS="gemini.google.com gemini.google gemini.gstatic.com bard.google.com
@@ -118,6 +133,11 @@ die()  {
 logw() { mkdir -p "$(dirname "$LOG")"; echo "$(date '+%F %T') $*" >> "$LOG"; }
 need_root() { [ "$(id -u)" -eq 0 ] || die "Нужен root: sudo psiphon-ai $*"; }
 in_list() { case " $2 " in *" $1 "*) return 0 ;; esac; return 1; }
+# Одна команда за раз: ручная смена страны не должна пересечься со сторожем
+lock() {
+    command -v flock >/dev/null || return 0
+    exec 9>"$LOCK"; flock -w 120 9 || die "другая команда psiphon-ai выполняется больше 2 минут — попробуйте позже"
+}
 
 load_env() {
     PORT=1080; REGION=""; REGIONS="$DEFAULT_REGIONS"
@@ -145,19 +165,59 @@ exit_info() {
     via 15 https://www.cloudflare.com/cdn-cgi/trace 2>/dev/null \
         | awk -F= '$1 == "ip" {ip = $2} $1 == "loc" {cc = $2} END {print ip, cc}'
 }
-# Gemini: "ok СТРАНА" / "bad ПРИЧИНА" / "down"
-# Страница Gemini содержит трёхбуквенный код страны, которую видит Google.
-# Если код из запрещённых или Google отправил на капчу — выход не годится.
+# Gemini: "ok СТРАНА [пометка]" / "bad ПРИЧИНА" / "down"
+#
+# Два шага:
+#  1. Страница gemini.google.com/app: капча Google или код страны из запрещённых —
+#     выход не годится. Код страны (3 буквы), который видит Google, есть в странице.
+#  2. Настоящий вопрос Gemini — тем же запросом, что шлёт веб-версия (адрес
+#     StreamGenerate, токены берутся со страницы). Страница может открываться и
+#     показывать «хорошую» страну, а на вопрос Gemini отказывает — это ловит шаг 2.
+#     Полный ответ — десятки КБ, отказ — сотни байт.
+#  Если шаг 2 не получилось выполнить (Google поменял страницу, нет токенов,
+#  запрос не принят) — это не считается отказом: оценка по шагу 1, а в
+#  $QSTAT пишется "broken", сторож раз в сутки отметит это в журнале.
+QSTAT_OK_BYTES=3000
 gemini_check() {
-    local page url cc
-    page="$(via 25 -L --compressed -H 'Accept-Language: en-US,en;q=0.9' -w '\n%{url_effective}' https://gemini.google.com/app 2>/dev/null)"
-    url="${page##*$'\n'}"
-    case "$url" in *"/sorry/"*|*google_abuse*) echo "bad капча Google"; return ;; esac
-    [ -n "${page%$'\n'*}" ] || { echo "down"; return; }
-    cc="$(printf '%s' "$page" | grep -oE '200,"[A-Z]{3}"' | head -1 | grep -oE '[A-Z]{3}')"
-    if [ -n "$cc" ] && in_list "$cc" "$GEMINI_DENY"; then echo "bad страна $cc"; return; fi
-    echo "ok ${cc:-?}"
+    local jar page url body cc bl sid at resp code size
+    jar="$(mktemp)"
+    page="$(via 25 -L --compressed -c "$jar" -H 'Accept-Language: ru-RU,ru;q=0.9,en;q=0.8' \
+            -w '\n%{url_effective}' https://gemini.google.com/app 2>/dev/null)"
+    url="${page##*$'\n'}"; body="${page%$'\n'*}"
+    case "$url" in *"/sorry/"*|*google_abuse*) rm -f "$jar"; echo "bad капча Google"; return ;; esac
+    [ -n "$body" ] || { rm -f "$jar"; echo "down"; return; }
+    cc="$(printf '%s' "$body" | grep -oE '200,"[A-Z]{3}"' | head -1 | grep -oE '[A-Z]{3}')"
+    if [ -n "$cc" ] && in_list "$cc" "$GEMINI_DENY"; then rm -f "$jar"; echo "bad страна $cc"; return; fi
+
+    # Токены веб-версии: at (SNlM0e), номер сборки (cfb2h), id сессии (FdrFJe)
+    tok() { printf '%s' "$body" | grep -oE "\"$1\":\"[^\"]*\"" | head -1 | cut -d'"' -f4; }
+    at="$(tok SNlM0e)"; bl="$(tok cfb2h)"; sid="$(tok FdrFJe)"
+    if [ -z "$at" ] || [ -z "$bl" ]; then
+        rm -f "$jar"; qstat broken 0 "нет токенов на странице"; echo "ok ${cc:-?} (вопрос не проверен)"; return
+    fi
+    resp="$(via 40 --compressed -b "$jar" -w '\n%{http_code}' \
+        -H 'Origin: https://gemini.google.com' -H 'X-Same-Domain: 1' \
+        -H 'Content-Type: application/x-www-form-urlencoded;charset=UTF-8' \
+        --data-urlencode 'f.req=[null,"[[\"Сколько будет 2+2? Ответь одним словом.\"],null,[\"\",\"\",\"\"]]"]' \
+        --data-urlencode "at=$at" \
+        "https://gemini.google.com/_/BardChatUi/data/assistant.lamda.BardFrontendService/StreamGenerate?bl=$bl&f.sid=$sid&hl=ru&_reqid=$((RANDOM * 10 + 100000))&rt=c" \
+        2>/dev/null)"
+    rm -f "$jar"
+    code="${resp##*$'\n'}"; size="$(printf '%s' "${resp%$'\n'*}" | wc -c | tr -d ' ')"
+    if [ "$code" != 200 ]; then
+        if [ -z "$code" ] || [ "$code" = 000 ]; then echo "down"; return; fi
+        qstat broken "$size" "ответ HTTP $code"; echo "ok ${cc:-?} (вопрос не проверен)"; return
+    fi
+    if [ "$size" -ge "$QSTAT_OK_BYTES" ]; then
+        qstat ok "$size" ""; echo "ok ${cc:-?} (ответил на вопрос)"
+    else
+        qstat refused "$size" ""; echo "bad отказал на вопрос (ответ $size байт)"
+    fi
 }
+# Итог последней проверки вопросом: ok | refused | broken
+QSTAT="$DATA/gemini-question"
+qstat() { printf '%s %s %s %s\n' "$1" "$2" "$(date '+%F %T')" "$3" > "$QSTAT" 2>/dev/null || true; }
+
 # ChatGPT API без ключа: 401 — доступен, 403 — страна не поддерживается
 openai_check() { via 15 -o /dev/null -w '%{http_code}' https://api.openai.com/v1/models 2>/dev/null; }
 
@@ -181,10 +241,16 @@ write_config() {
   "PropagationChannelId": "92AACC5BABE0944C",
   "SponsorId": "1BC527D3D09985CF",
   "RemoteServerListURLs": [
-    {"URL": "$(printf %s 'https://s3.amazonaws.com/psiphon/web/mjr4-p23r-puwl/server_list_compressed' | base64 -w0)", "OnlyAfterAttempts": 0, "SkipVerify": false}
+    {"URL": "$(printf %s 'https://s3.amazonaws.com/psiphon/web/mjr4-p23r-puwl/server_list_compressed' | base64 -w0)", "OnlyAfterAttempts": 0, "SkipVerify": false},
+    {"URL": "$(printf %s 'https://www.systemsafariuniversitydebt.com/web/mjr4-p23r-puwl/server_list_compressed' | base64 -w0)", "OnlyAfterAttempts": 2, "SkipVerify": true},
+    {"URL": "$(printf %s 'https://www.xydiamonddbexpert.com/web/mjr4-p23r-puwl/server_list_compressed' | base64 -w0)", "OnlyAfterAttempts": 2, "SkipVerify": true},
+    {"URL": "$(printf %s 'https://www.blogsfmcancercitizen.com/web/mjr4-p23r-puwl/server_list_compressed' | base64 -w0)", "OnlyAfterAttempts": 2, "SkipVerify": true}
   ],
   "ObfuscatedServerListRootURLs": [
-    {"URL": "$(printf %s 'https://s3.amazonaws.com/psiphon/web/mjr4-p23r-puwl/osl' | base64 -w0)", "OnlyAfterAttempts": 0, "SkipVerify": false}
+    {"URL": "$(printf %s 'https://s3.amazonaws.com/psiphon/web/mjr4-p23r-puwl/osl' | base64 -w0)", "OnlyAfterAttempts": 0, "SkipVerify": false},
+    {"URL": "$(printf %s 'https://www.systemsafariuniversitydebt.com/web/mjr4-p23r-puwl/osl' | base64 -w0)", "OnlyAfterAttempts": 2, "SkipVerify": true},
+    {"URL": "$(printf %s 'https://www.xydiamonddbexpert.com/web/mjr4-p23r-puwl/osl' | base64 -w0)", "OnlyAfterAttempts": 2, "SkipVerify": true},
+    {"URL": "$(printf %s 'https://www.blogsfmcancercitizen.com/web/mjr4-p23r-puwl/osl' | base64 -w0)", "OnlyAfterAttempts": 2, "SkipVerify": true}
   ],
   "RemoteServerListSignaturePublicKey": "MIICIDANBgkqhkiG9w0BAQEFAAOCAg0AMIICCAKCAgEAt7Ls+/39r+T6zNW7GiVpJfzq/xvL9SBH5rIFnk0RXYEYavax3WS6HOD35eTAqn8AniOwiH+DOkvgSKF2caqk/y1dfq47Pdymtwzp9ikpB1C5OfAysXzBiwVJlCdajBKvBZDerV1cMvRzCKvKwRmvDmHgphQQ7WfXIGbRbmmk6opMBh3roE42KcotLFtqp0RRwLtcBRNtCdsrVsjiI1Lqz/lH+T61sGjSjQ3CHMuZYSQJZo/KrvzgQXpkaCTdbObxHqb6/+i1qaVOfEsvjoiyzTxJADvSytVtcTjijhPEV6XskJVHE1Zgl+7rATr/pDQkw6DPCNBS1+Y6fy7GstZALQXwEDN/qhQI9kWkHijT8ns+i1vGg00Mk/6J75arLhqcodWsdeG/M/moWgqQAnlZAGVtJI1OgeF5fsPpXu4kctOfuZlGjVZXQNW34aOzm8r8S0eVZitPlbhcPiR4gT/aSMz/wd8lZlzZYsje/Jr8u/YtlwjjreZrGRmG8KMOzukV3lLmMppXFMvl4bxv6YFEmIuTsOhbLTwFgh7KYNjodLj/LsqRVfwz31PgWQFTEPICV7GCvgVlPRxnofqKSjgTWI4mxDhBpVcATvaoBl1L/6WLbFvBsoAUBItWwctO2xalKxF5szhGm8lccoc5MZr8kfE0uxMgsxz4er68iCID+rsCAQM=",
   "ServerEntrySignaturePublicKey": "sHuUVTWaRyh5pZwy4UguSgkwmBe0EHtJJkoF5WrxmvA=",
@@ -226,7 +292,7 @@ pick_region() {   # pick_region [СТРАНЫ]
 
 # =============================================================================
 cmd_install() {
-    need_root install
+    need_root install; lock
     local force=0 regions_arg="" port_arg="" old_env="" old_port=""
     while [ $# -gt 0 ]; do
         case "$1" in
@@ -301,6 +367,14 @@ cmd_install() {
     id "$USR" >/dev/null 2>&1 || useradd --system --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin "$USR" || die "не создался пользователь $USR"
     install -d -m 755 "$LIB" "$ETC"
     install -d -m 700 -o "$USR" -g "$USR" "$DATA"
+    # Обновление: запоминаем прежние клиент, конфиг и службу — для отката и чтобы
+    # не перезапускать Psiphon (и не рвать нейросети клиентам), если ничего не изменилось
+    local update=0 fp_before="" f
+    if [ -x "$BIN" ] && systemctl is-active --quiet "$UNIT"; then
+        update=1
+        fp_before="$(cat "$BIN" "$CONF" "/etc/systemd/system/$UNIT" 2>/dev/null | sha256sum)"
+        for f in "$BIN" "$CONF" "/etc/systemd/system/$UNIT"; do [ -e "$f" ] && cp -a "$f" "$f.prev"; done
+    fi
     install -m 755 "$tmp/psiphon" "$BIN"; rm -rf "$tmp"
     install -m 755 "$0" "$SELF" 2>/dev/null || cp "$0" "$SELF"; chmod 755 "$SELF"
     grep -q '^cmd_watch()' "$SELF" 2>/dev/null || die "команда $SELF записалась не целиком — запускайте через: mynode psiphon install"
@@ -323,8 +397,13 @@ Group=$USR
 ExecStart=$BIN -config $CONF
 Restart=always
 RestartSec=5
+# Xray важнее: Psiphon уступает ему процессор, а при нехватке памяти система
+# в первую очередь остановит Psiphon, а не ноду
+Nice=5
+OOMScoreAdjust=500
 MemoryMax=300M
 CPUQuota=50%
+LimitNOFILE=65536
 NoNewPrivileges=yes
 ProtectSystem=strict
 ProtectHome=yes
@@ -352,20 +431,29 @@ TimeoutStartSec=600
 UNITEOF
     cat > "/etc/systemd/system/$WTIMER" <<UNITEOF
 [Unit]
-Description=psiphon-ai: проверка раз в 5 минут
+Description=psiphon-ai: туннель раз в минуту, Gemini раз в 5 минут
 
 [Timer]
 OnBootSec=3min
-OnUnitActiveSec=5min
+OnUnitActiveSec=1min
 
 [Install]
 WantedBy=timers.target
 UNITEOF
     systemctl daemon-reload
     systemctl enable "$UNIT" >/dev/null 2>&1
-    # restart, а не start: при обновлении служба уже работает со старым клиентом и конфигом
-    systemctl restart "$UNIT" >/dev/null 2>&1 || die "служба $UNIT не запустилась"
-    ok "служба $UNIT запущена"
+    if [ "$update" = 1 ] && [ "$(cat "$BIN" "$CONF" "/etc/systemd/system/$UNIT" 2>/dev/null | sha256sum)" = "$fp_before" ]; then
+        ok "клиент, конфиг и служба не изменились — Psiphon не перезапускаю"
+    else
+        systemctl restart "$UNIT" >/dev/null 2>&1 || die "служба $UNIT не запустилась"
+        ok "служба $UNIT запущена"
+        if [ "$update" = 1 ] && ! wait_tunnel 120; then
+            for f in "$BIN" "$CONF" "/etc/systemd/system/$UNIT"; do [ -e "$f.prev" ] && mv -f "$f.prev" "$f"; done
+            systemctl daemon-reload; systemctl restart "$UNIT"
+            die "с новой версией туннель не поднялся за 2 минуты — вернул прежнюю"
+        fi
+    fi
+    rm -f "$BIN.prev" "$CONF.prev" "/etc/systemd/system/$UNIT.prev"
 
     hdr "Подбор страны выхода"
     if wait_tunnel 120 && exit_good >/dev/null; then
@@ -373,7 +461,7 @@ UNITEOF
     else
         pick_region "$REGIONS" || true
     fi
-    systemctl enable --now "$WTIMER" >/dev/null 2>&1 && ok "сторож включён: проверка раз в 5 минут"
+    systemctl enable --now "$WTIMER" >/dev/null 2>&1 && ok "сторож включён: туннель раз в минуту, Gemini раз в 5 минут"
     logw "установлен, страна $REGION, порт $PORT"
 
     hdr "Готово"
@@ -446,6 +534,10 @@ cmd_status() {
         local g o
         g="$(gemini_check)"
         case "$g" in
+            *"ответил на вопрос"*) ok "Gemini: ответил на вопрос (Google видит страну $(echo "$g" | cut -d' ' -f2))" ;;
+            *"вопрос не проверен"*)
+                ok "Gemini: страна подходит ($(echo "$g" | cut -d' ' -f2))"
+                bad "Gemini: проверить вопросом не удалось ($(cut -d' ' -f5- "$QSTAT" 2>/dev/null)) — Google мог поменять веб-версию, скрипту нужна правка" ;;
             ok*)  ok "Gemini: пускает (Google видит страну ${g#ok })" ;;
             bad*) bad "Gemini: не пускает — ${g#bad }. Сменить страну: psiphon-ai region auto" ;;
             *)    bad "Gemini: не ответил за 25 с — туннель медленный или Google тормозит" ;;
@@ -525,7 +617,7 @@ PROFILE
 }
 
 cmd_region() {
-    need_root region; load_env
+    need_root region; load_env; lock
     local r; r="$(echo "${1:-}" | tr 'a-z' 'A-Z')"
     [ -n "$r" ] || die "Укажите страну: psiphon-ai region DE  (или auto — подобрать)"
     if [ "$r" = AUTO ]; then pick_region "$REGIONS"; return; fi
@@ -541,43 +633,56 @@ cmd_region() {
 cmd_watch() {
     need_root watch; load_env
     [ -x "$BIN" ] || exit 0
-    local dead=0 last_rot=0 rot_day="" rot_n=0 now today why
+    # Если сейчас идёт ручная команда (region, install…) — эту проверку пропускаем
+    exec 9>"$LOCK"; if command -v flock >/dev/null; then flock -n 9 || exit 0; fi
+    local last_full=0 last_restart=0 bad_n=0 last_rot=0 rot_day="" rot_n=0 qlog_day="" now today why rc
     # shellcheck disable=SC1090
     [ -r "$STATE" ] && . "$STATE"
     now="$(date +%s)"; today="$(date +%F)"
     [ "$rot_day" = "$today" ] || { rot_day="$today"; rot_n=0; }
 
     if ! systemctl is-active --quiet "$UNIT"; then
-        systemctl restart "$UNIT"; logw "служба не работала — запустил"
-    fi
-    local rc
-    why="$(exit_good)"; rc=$?
-    if [ "$rc" = 0 ]; then
-        dead=0
-    elif [ "$rc" = 2 ]; then
-        dead=$((dead + 1))
-        if [ "$dead" -ge "$DEAD_LIMIT" ]; then
-            systemctl restart "$UNIT"; logw "туннель не отвечает $dead проверки подряд — перезапуск"; dead=0
-        fi
-    else
-        dead=0
-        if [ $((now - last_rot)) -lt "$COOLDOWN" ]; then
-            logw "плохой выход ($why), но страну меняли недавно — жду"
-        elif [ "$rot_n" -ge "$MAX_ROT_DAY" ]; then
-            logw "плохой выход ($why), но лимит $MAX_ROT_DAY смен за сутки исчерпан"
+        systemctl restart "$UNIT"; logw "служба не работала — запустил"; last_restart="$now"
+    # 1. Каждую минуту: жив ли туннель. Повтор через 10 с — разовый сбой не в счёт.
+    elif ! tunnel_alive && { sleep 10; ! tunnel_alive; }; then
+        if [ $((now - last_restart)) -ge "$DEAD_COOLDOWN" ]; then
+            systemctl restart "$UNIT"; logw "туннель не отвечает — перезапуск"; last_restart="$now"
         else
-            local next="" r found=0
-            for r in $REGIONS; do
-                if [ "$found" = 1 ]; then next="$r"; break; fi
-                [ "$r" = "$REGION" ] && found=1
-            done
-            [ -n "$next" ] || next="${REGIONS%% *}"
-            logw "плохой выход в ${REGION:-?} ($why) — меняю на $next"
-            switch_region "$next" || logw "туннель в $next не поднялся"
-            last_rot="$now"; rot_n=$((rot_n + 1))
+            logw "туннель не отвечает, но перезапускали меньше $((DEAD_COOLDOWN / 60)) мин назад — жду"
+        fi
+    # 2. Раз в 5 минут: страна выхода и Gemini
+    elif [ $((now - last_full)) -ge "$FULL_EVERY" ]; then
+        last_full="$now"
+        why="$(exit_good)"; rc=$?
+        if [ -r "$QSTAT" ] && [ "$(cut -d' ' -f1 "$QSTAT")" = broken ] && [ "${qlog_day:-}" != "$today" ]; then
+            logw "проверка Gemini вопросом не работает ($(cut -d' ' -f5- "$QSTAT")) — оцениваю по стране; если так несколько дней, скрипту нужна правка"
+            qlog_day="$today"
+        fi
+        if [ "$rc" = 0 ]; then
+            bad_n=0
+        elif [ "$rc" = 1 ]; then
+            bad_n=$((bad_n + 1))
+            if [ "$bad_n" -lt "$BAD_LIMIT" ]; then
+                logw "плохой выход в ${REGION:-?} ($why) — проверю ещё раз через 5 минут"
+            elif [ $((now - last_rot)) -lt "$COOLDOWN" ]; then
+                logw "плохой выход ($why), но страну меняли недавно — жду"
+            elif [ "$rot_n" -ge "$MAX_ROT_DAY" ]; then
+                logw "плохой выход ($why), но лимит $MAX_ROT_DAY смен за сутки исчерпан"
+            else
+                local next="" r found=0
+                for r in $REGIONS; do
+                    if [ "$found" = 1 ]; then next="$r"; break; fi
+                    [ "$r" = "$REGION" ] && found=1
+                done
+                [ -n "$next" ] || next="${REGIONS%% *}"
+                logw "плохой выход в ${REGION:-?} ($why) $bad_n проверки подряд — меняю на $next"
+                switch_region "$next" || logw "туннель в $next не поднялся"
+                last_rot="$now"; last_restart="$now"; rot_n=$((rot_n + 1)); bad_n=0
+            fi
         fi
     fi
-    printf 'dead=%s\nlast_rot=%s\nrot_day=%s\nrot_n=%s\n' "$dead" "$last_rot" "$rot_day" "$rot_n" > "$STATE"
+    printf 'last_full=%s\nlast_restart=%s\nbad_n=%s\nlast_rot=%s\nrot_day=%s\nrot_n=%s\nqlog_day=%s\n' \
+        "$last_full" "$last_restart" "$bad_n" "$last_rot" "$rot_day" "$rot_n" "$qlog_day" > "$STATE"
     # журнал не растёт бесконечно: последние 2000 строк
     if [ -f "$LOG" ] && [ "$(wc -l < "$LOG")" -gt 2500 ]; then tail -n 2000 "$LOG" > "$LOG.tmp" && mv -f "$LOG.tmp" "$LOG"; fi
 }
@@ -585,7 +690,7 @@ cmd_watch() {
 # Удалить остатки psiphon32 (manual32) после перехода на psiphon-ai.
 # Удаляется, только если наш Psiphon работает: иначе у нейросетей не останется выхода.
 cmd_cleanup_old() {
-    need_root cleanup-old; load_env
+    need_root cleanup-old; load_env; lock
     local u found=0 p
     local units="psiphon32-watch.timer psiphon32-watch.service psiphon32.service psiphon32-net.service"
     local paths="/etc/psiphon32 /usr/local/lib/psiphon32 /var/lib/psiphon32 /var/lib/psiphon32-watch /var/lib/psiphon32-profile /usr/local/sbin/psiphon32"
@@ -621,16 +726,26 @@ cmd_cleanup_old() {
 }
 
 cmd_uninstall() {
-    need_root uninstall
+    need_root uninstall; load_env; lock
+    local restore=0 force=0 a conns
+    for a in "$@"; do case "$a" in --restore-old) restore=1 ;; --force) force=1 ;; esac; done
+    # Через Psiphon идут соединения — значит, профиль ноды на него ссылается. Без замены
+    # (старого psiphon32 на том же порту) удаление сломает нейросети у клиентов.
+    conns="$(ss -tnH state established "( dport = :$PORT )" 2>/dev/null | grep -c '127.0.0.1')"
+    if [ "$restore" = 0 ] && [ "$force" = 0 ] && [ "${conns:-0}" -gt 0 ]; then
+        die "Сейчас через Psiphon идёт $conns соединений: в профиле ноды есть psiphon-out. Удалите из профиля выход psiphon-out и два правила нейросетей — иначе нейросети у клиентов перестанут открываться. Удалить всё равно: psiphon-ai uninstall --force"
+    fi
     systemctl disable --now "$WTIMER" "$UNIT" >/dev/null 2>&1
     rm -f "/etc/systemd/system/$UNIT" "/etc/systemd/system/$WUNIT" "/etc/systemd/system/$WTIMER"
     systemctl daemon-reload
     rm -rf "$LIB" "$ETC" "$DATA"
     id "$USR" >/dev/null 2>&1 && userdel "$USR" >/dev/null 2>&1
     ok "psiphon-ai удалён (журнал оставлен: $LOG)"
-    if [ "${1:-}" = "--restore-old" ] && [ -f /etc/systemd/system/psiphon32.service ]; then
+    if [ "$restore" = 1 ] && [ -f /etc/systemd/system/psiphon32.service ]; then
         [ -f /etc/systemd/system/psiphon32-net.service ] && systemctl enable --now psiphon32-net.service >/dev/null 2>&1
         systemctl enable --now psiphon32.service psiphon32-watch.timer >/dev/null 2>&1 && ok "старый psiphon32 включён обратно"
+    else
+        warn "если в профиле ноды остался psiphon-out — уберите его и два правила нейросетей"
     fi
     rm -f "$SELF"
 }
@@ -640,10 +755,10 @@ case "${1:-}" in
     status|"") cmd_status ;;
     profile)   cmd_profile ;;
     region)    shift; cmd_region "${1:-}" ;;
-    restart)   need_root restart; systemctl restart "$UNIT"; load_env; if wait_tunnel 90; then ok "туннель работает: $(exit_info)"; else warn "туннель не поднялся за 90 с"; fi ;;
+    restart)   need_root restart; load_env; lock; systemctl restart "$UNIT"; if wait_tunnel 90; then ok "туннель работает: $(exit_info)"; else warn "туннель не поднялся за 90 с"; fi ;;
     log)       [ -s "$LOG" ] && tail -n 40 "$LOG" || echo "Журнал пуст: $LOG" ;;
     watch)     cmd_watch ;;
-    uninstall) shift; cmd_uninstall "${1:-}" ;;
+    uninstall) shift; cmd_uninstall "$@" ;;
     cleanup-old) cmd_cleanup_old ;;
     -h|--help|help) awk 'NR > 1 && /^#/ {sub(/^# ?/, ""); print; next} NR > 1 {exit}' "$0" ;;
     *) die "Неизвестная команда: $1 (справка: psiphon-ai help)" ;;

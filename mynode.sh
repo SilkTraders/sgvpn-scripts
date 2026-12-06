@@ -91,7 +91,7 @@ mynode — управление нодами SG VPN
   bridge-check IP [ПОРТ] [SNI]  Доходит ли входящая нода до моста (требует root)
   scan [опции]        Поиск Reality-таргетов (Linux и macOS)
   target ДОМЕН [IP]   Проверка домена на роль Reality target (Linux и macOS)
-  psiphon КОМАНДА     Нейросети через Psiphon: install | status | profile | region CC|auto | restart | log | uninstall [--restore-old] | cleanup-old
+  psiphon КОМАНДА     Нейросети через Psiphon: install | status | profile | region CC|auto | restart | log | uninstall [--restore-old] [--force] | cleanup-old
   self-install        Установить эту команду глобально как 'mynode'
   update              Обновить локальную копию до текущей версии из репозитория
   help                Эта справка
@@ -339,7 +339,9 @@ SMENU
                     if [[ "$(ask 'Включить обратно старый psiphon32 (manual32), если он был? (y/N): ')" =~ ^[YyДд]$ ]]; then
                         ( cmd_psiphon uninstall --restore-old )
                     else
-                        ( cmd_psiphon uninstall )
+                        ( cmd_psiphon uninstall ) || {
+                            [[ "$(ask 'Удалить всё равно (нейросети у клиентов перестанут открываться)? Введите YES: ')" == "YES" ]] \
+                                && ( cmd_psiphon uninstall --force ); }
                     fi
                 else warn "Отменено."; fi ;;
             25) if [[ "$(ask 'Удалить остатки psiphon32 (manual32) насовсем? Введите YES: ')" == "YES" ]]; then
