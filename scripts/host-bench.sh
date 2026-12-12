@@ -1,6 +1,10 @@
 #!/usr/bin/env bash
 # =============================================================================
-#  host-bench — проверка сервера хостера ПЕРЕД тем, как ставить на него ноду (v1)
+#  host-bench — проверка сервера хостера ПЕРЕД тем, как ставить на него ноду (v1.1)
+#
+#  v1.1: владелец сети (автономная система) и блок адресов по whois (RIPEstat);
+#  предупреждение, если сеть из списка проблемных. Хостер может перепродавать
+#  чужие серверы: Avanetco (декабрь 2026) оказался сетью Hetzner.
 #
 #  Отвечает на вопросы:
 #    - какой процессор продали и сколько его на самом деле дают под нагрузкой
@@ -48,6 +52,10 @@ MIN_SCALE=75        # % от идеального ускорения на все
 MIN_AES_GBS=1.5     # ГБ/с AES-256-GCM на одном ядре
 MAX_LOSS=1          # % потерь пакетов до России
 MAX_RU_MS=80        # мс задержки до России (для моста и ноды прямого выхода)
+# Сети, к которым у части российских провайдеров соединения замерзают после
+# ~16 КБ: пинг есть, а VPN не работает (наблюдения ноября–декабря 2026).
+# Сверяется с владельцем сети без учёта регистра; дописывать через |.
+RISKY_NETS="hetzner|ovh|digitalocean|m247"
 
 WARNS=0
 hdr()  { echo ""; echo "── $* ──"; }
@@ -226,7 +234,7 @@ sec_ip() {
     org="$(echo "$json" | sed -n 's/.*"org": *"\([^"]*\)".*/\1/p' | head -1)"
     info "IPv4: $ip"
     info "Страна по базе ipinfo: ${country:-?} ${city:+($city)}, владелец сети: ${org:-?}"
-    info "Номер сети (AS…) в строке выше — по нему ТСПУ блокирует целых хостеров; сверяйте с историей своих блокировок"
+    net_owner "$ip" "$org"
 
     if have python3; then check_from_ru "$ip"
     else info "Проверка доступности из России пропущена: нет python3"; fi
@@ -251,6 +259,56 @@ Netflix https://www.netflix.com/
 URLS
     info "Код 000 — сервис не отвечает этому IP. Коды 200/204/301/302 — открыт; 403 — сервис отвечает, но может требовать проверку"
     info "Регион, который сервисы видят у этого IP, скрипт не определяет"
+}
+
+# Чья это сеть на самом деле. $1 — IP, $2 — владелец по ipinfo (может быть пустым).
+# Автономная система (AS) — сеть, через которую адрес выходит в интернет; по ней
+# видно настоящего владельца, даже если сервер продал перепродавец.
+net_owner() {
+    local ip="$1" org="$2" nf="" asn="" holder="" blk="" bname="" owners hit
+    if have python3; then
+        nf="$(python3 - "$ip" <<'PY'
+import json, sys, urllib.request
+ip = sys.argv[1]
+def get(u):
+    req = urllib.request.Request(u, headers={"User-Agent": "host-bench"})
+    with urllib.request.urlopen(req, timeout=15) as r:
+        return json.load(r)
+asn = holder = blk = name = ""
+try:
+    a = get("https://stat.ripe.net/data/prefix-overview/data.json?resource=" + ip)["data"].get("asns") or []
+    if a:
+        asn, holder = "AS%s" % a[0].get("asn", ""), a[0].get("holder", "")
+except Exception:
+    pass
+try:
+    for rec in get("https://stat.ripe.net/data/whois/data.json?resource=" + ip)["data"].get("records") or []:
+        kv = {}
+        for x in rec:
+            kv.setdefault(str(x.get("key", "")).lower(), str(x.get("value", "")))
+        b = kv.get("inetnum") or kv.get("cidr") or kv.get("netrange")
+        if b:
+            vals = [kv.get(k, "") for k in ("netname", "descr", "org-name", "orgname")]
+            blk, name = b, " / ".join(v for v in dict.fromkeys(vals) if v)
+            break
+except Exception:
+    pass
+print("|".join(s.replace("|", " ") for s in (asn, holder, blk, name)))
+PY
+)"
+        IFS='|' read -r asn holder blk bname <<< "$nf"
+    fi
+    [ -n "$asn" ] && info "Сеть (автономная система): $asn ${holder}"
+    [ -n "$blk" ] && info "Блок адресов по whois: $blk${bname:+, $bname}"
+    owners="$org $holder $bname"
+    hit="$(echo "$owners" | grep -oiE "$RISKY_NETS" | head -1)"
+    if [ -n "$hit" ]; then
+        warn "Сеть $hit: у части российских провайдеров соединения к ней замерзают после ~16 КБ — пинг есть, а VPN не работает. В пул балансера не брать, только ручная нода"
+    elif [ -n "${org}${holder}" ]; then
+        ok "Сеть не из списка проблемных (${RISKY_NETS//|/, })"
+    else
+        info "Владельца сети определить не удалось. Вручную: whois -h whois.ripe.net $ip"
+    fi
 }
 
 # Доступность IP из России через узлы check-host.net (TCP на порт SSH)
